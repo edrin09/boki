@@ -503,7 +503,11 @@
             <el-table-column type="expand">
               <template #default="{ row }">
                 <div class="aux-voucher-entries">
-                  <div v-for="(e, i) in row.entries" :key="i" class="aux-voucher-entries__line">
+                  <div
+                    v-for="(e, i) in row.entries"
+                    :key="i"
+                    :class="['aux-voucher-entries__line', { 'is-other': e.related === false }]"
+                  >
                     <span class="aux-voucher-entries__summary">{{ e.summary || '-' }}</span>
                     <span class="aux-voucher-entries__account">{{ e.accountCode }} {{ e.accountName }}</span>
                     <span class="aux-voucher-entries__amount">
@@ -1311,6 +1315,16 @@ onMounted(load)
 
     &:last-child {
       border-bottom: none;
+    }
+
+    // 本凭证里与该档案无关的分录（税金行、银行存款行等）：展开仍显示，
+    // 但压淡呈现，避免和「这条往来实际发生的分录」混淆
+    &.is-other {
+      .aux-voucher-entries__summary,
+      .aux-voucher-entries__account,
+      .aux-voucher-entries__amount {
+        opacity: 0.5;
+      }
     }
   }
 

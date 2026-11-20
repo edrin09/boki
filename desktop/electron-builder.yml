@@ -9,6 +9,15 @@ directories:
   output: release
   buildResources: build
 
+# 只保留中文/英文语言包：Electron 自带 55 个 locales（50 MB），BOKI 只用这两种（1.2 MB）。
+# 走 electronDist 通道时该配置未必生效，scripts/after-pack.js 里另有等价的兜底裁剪。
+electronLanguages:
+  - zh-CN
+  - en-US
+
+# 打包后裁剪 Electron 运行时里的无用文件（多余语言包、default_app.asar）
+afterPack: ./scripts/after-pack.js
+
 # Electron 运行时来源：指向已解压好的发行目录。
 # 默认行为是下载 zip 后解压到 <appOutDir>.tmp 再 rename 成 win-unpacked，
 # 而本机安全垫片会拦截大目录 rename（实测 EPERM，73 个文件的目录也拒）。

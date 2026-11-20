@@ -22,7 +22,9 @@ import { fileURLToPath } from 'node:url'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const desktopDir = path.resolve(__dirname, '..')
 const repoRoot = path.resolve(desktopDir, '..')
-const releaseDir = path.join(desktopDir, 'release')
+const releaseDir = process.env.RELEASE_DIR
+  ? path.resolve(process.env.RELEASE_DIR)
+  : path.join(desktopDir, 'release')
 
 const args = process.argv.slice(2)
 const skipBuild = args.includes('--skip-build')

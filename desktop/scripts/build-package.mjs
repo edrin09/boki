@@ -21,7 +21,11 @@ const frontendDir = path.join(repoRoot, 'frontend')
 const stageDir = path.join(desktopDir, 'stage')
 const stageServer = path.join(stageDir, 'server')
 const stageWeb = path.join(stageDir, 'web')
-const releaseDir = path.join(desktopDir, 'release')
+// 产物目录默认 release/；RELEASE_DIR 可指向别处，用于旧产物被杀软/索引器长期占用
+// 无法清理时换目录出包（verify-package.mjs / release.mjs 认同一个变量，路径不分叉）。
+const releaseDir = process.env.RELEASE_DIR
+  ? path.resolve(process.env.RELEASE_DIR)
+  : path.join(desktopDir, 'release')
 
 const args = process.argv.slice(2)
 const skipWeb = args.includes('--skip-web')
