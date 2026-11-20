@@ -27,7 +27,13 @@ const repoRoot = path.resolve(desktopDir, '..')
 const releaseDir = process.env.RELEASE_DIR
   ? path.resolve(desktopDir, process.env.RELEASE_DIR)
   : path.join(desktopDir, 'release')
-const resources = path.join(releaseDir, 'win-unpacked', 'resources')
+// 新安装包不再产出 win-unpacked：轻壳安装目录就是 desktop/stage-shell。
+// 两种布局都支持，旧 release/win-unpacked 仍可用于回归旧产物。
+const stagedResources = path.join(desktopDir, 'stage-shell', 'resources')
+const unpackedResources = path.join(releaseDir, 'win-unpacked', 'resources')
+const resources = fs.existsSync(path.join(stagedResources, 'server'))
+  ? stagedResources
+  : unpackedResources
 const serverDir = path.join(resources, 'server')
 const PORT = Number(process.env.VERIFY_PORT || 19300)
 const BASE = `http://127.0.0.1:${PORT}/api`

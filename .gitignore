@@ -95,8 +95,12 @@ desktop/*
 !desktop/scripts
 !desktop/package.json
 !desktop/package-lock.json
-!desktop/electron-builder.yml
 !desktop/installer-hooks.nsh
+# WebView2 轻壳源码与 NSIS 安装脚本（Electron 壳保留作回退，不参与打包）
+!desktop/shell/
+!desktop/installer.nsi
+# 轻壳构建期按仓库根 .env 生成的 Brand/AssemblyVersion，不入库
+desktop/shell/generated/
 # 出厂市场配置：由 scripts/build-package.mjs 依据仓库根 .env 生成，不入库
 desktop/src/marketplace.js
 # 打包机上的本地验证脚本与它生成的样本（不是产品代码，不入库）
