@@ -11,8 +11,7 @@ namespace BokiShell
     /// 运行期路径与配置。
     ///
     /// 数据目录固定为 ProgramData\BOKI（安装目录对普通用户只读，
-    /// SQLite 建库与 WAL 写入必须落在可写位置），与旧 Electron 壳保持完全一致，
-    /// 升级后原账套、日志、插件目录原地可用。
+    /// SQLite 建库与 WAL 写入必须落在可写位置），升级后原账套、日志、插件目录原地可用。
     /// </summary>
     internal static class AppPaths
     {
@@ -32,7 +31,7 @@ namespace BokiShell
         public static readonly string PluginsDir = Path.Combine(Root, "plugins");
         public static readonly string WebViewData = Path.Combine(Root, "webview2");
 
-        /// <summary>数据根目录：ProgramData\BOKI（与旧 Electron 壳完全一致）。</summary>
+        /// <summary>数据根目录：ProgramData\BOKI。</summary>
         private static string ResolveRoot()
         {
             return Path.Combine(

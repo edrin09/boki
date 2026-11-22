@@ -1,8 +1,7 @@
 /**
  * WebView2 轻壳构建：下载/缓存 WebView2 SDK → 生成 Brand/AssemblyInfo → csc 编译 → 暂存安装目录。
  *
- * 与旧的 Electron 壳相比，本模块产出的壳本体只有几百 KB（managed DLL + Loader），
- * 浏览器内核用系统自带 WebView2 运行时，不再随包 Electron。
+ * 壳本体只有几百 KB（managed DLL + Loader），浏览器内核用系统自带 WebView2 运行时。
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -11,7 +10,7 @@ import { spawnSync } from 'node:child_process'
 const WEBVIEW2_VERSION = '1.0.4314.35'
 const WEBVIEW2_NUPKG = `https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/${WEBVIEW2_VERSION}/microsoft.web.webview2.${WEBVIEW2_VERSION}.nupkg`
 const WEBVIEW2_BOOTSTRAPPER = 'https://go.microsoft.com/fwlink/p/?LinkId=2124703'
-// electron-builder 官方镜像里的 NSIS 3.0.4.1（含 nsDialogs / MUI2，约 1.2 MB）
+// NSIS 3.0.4.1（含 nsDialogs / MUI2，约 1.2 MB），取自 npmmirror 二进制镜像
 const NSIS_URL =
   'https://registry.npmmirror.com/-/binary/electron-builder-binaries/nsis-3.0.4.1/nsis-3.0.4.1.7z'
 const UTF8_BOM = '\uFEFF'
@@ -248,7 +247,7 @@ export function resolveMakensis(desktopDir, log, fail) {
     if (first) return first.trim()
   }
 
-  // 本机没有 NSIS：从 npmmirror 下载 electron-builder 同款编译器并解压到 .cache
+  // 本机没有 NSIS：从 npmmirror 下载 NSIS 编译器并解压到 .cache
   log('下载 NSIS 编译器（首次打包约 1.2 MB）')
   const cacheDir = path.join(desktopDir, '.cache', 'nsis')
   const pkg = path.join(cacheDir, 'nsis-3.0.4.1.7z')

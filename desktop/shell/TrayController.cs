@@ -2,11 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Windows.Forms;
 
 namespace BokiShell
 {
-    /// <summary>托盘图标与右键菜单（与旧 Electron 壳的菜单项保持一致）。</summary>
+    /// <summary>托盘图标与右键菜单。</summary>
     internal sealed class TrayController : IDisposable
     {
         private readonly NotifyIcon icon;
@@ -22,16 +23,8 @@ namespace BokiShell
             this.restartAction = restartAction;
             this.exitAction = exitAction;
 
-            Icon trayIcon = null;
-            try
-            {
-                trayIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-            }
             icon = new NotifyIcon();
-            icon.Icon = trayIcon != null ? trayIcon : SystemIcons.Application;
+            icon.Icon = LoadAppIcon(16) ?? SystemIcons.Application;
             icon.Text = Brand.AppTitle;
             icon.Visible = true;
             icon.DoubleClick += delegate { form.ShowWindow(); };
@@ -42,6 +35,34 @@ namespace BokiShell
                 menu.Items.Clear();
                 FillMenu(menu);
             };
+        }
+
+        /// <summary>
+        /// 从 exe 旁的 icon.ico 按指定像素取原生帧（托盘 16px、任务栏 32px）。
+        /// ExtractAssociatedIcon 只返回 32x32 帧，托盘会把 32px 硬缩到 16px，
+        /// 角标发虚；icon.ico 含 16~256 各尺寸，按需提取即为原生清晰度。
+        /// </summary>
+        internal static Icon LoadAppIcon(int size)
+        {
+            try
+            {
+                string icoPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "icon.ico");
+                if (File.Exists(icoPath))
+                {
+                    return new Icon(icoPath, size, size);
+                }
+            }
+            catch
+            {
+            }
+            try
+            {
+                return Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         public void ShowBalloon(string title, string text)

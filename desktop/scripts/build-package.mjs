@@ -309,10 +309,8 @@ hooksSrc = hooksSrc
     `$1${CONTACT.publisher}$2`,
   )
   // 官网行是 Link 控件：链接文本即 URL，点击由 ContactOpenSite ExecShell 打开
+  // （安装页为精简版，邮箱/电话/微信不再上页，联系方式一律走官网）
   .replace(/(\$\{NSD_CreateLink\}[^\n]*")[^"\n]*("\s*\r?\n\s*Pop \$ContactValSite)/, `$1${CONTACT.officialSite}$2`)
-  .replace(/(\$\{NSD_CreateLabel\}[^\n]*")[^"\n]*("\s*\r?\n\s*Pop \$ContactValEmail)/, `$1${CONTACT.email}$2`)
-  .replace(/(\$\{NSD_CreateLabel\}[^\n]*")[^"\n]*("\s*\r?\n\s*Pop \$ContactValPhone)/, `$1${CONTACT.phone}$2`)
-  .replace(/(\$\{NSD_CreateLabel\}[^\n]*")[^"\n]*("\s*\r?\n\s*Pop \$ContactValWechat)/, `$1${CONTACT.wechat}$2`)
   .replace(/"BOKI_LOGO_PATH_PLACEHOLDER"/, `"${logoPath}"`)
 fs.writeFileSync(hooksPath, UTF8_BOM + hooksSrc)
 
@@ -483,10 +481,9 @@ console.log(`  server 暂存体积 ${dirSizeMB(stageServer).toFixed(1)} MB`)
 log('生成应用图标')
 run(process.execPath, [path.join(desktopDir, 'scripts', 'make-icon.mjs')])
 
-// ---------- 5.5 WebView2 轻壳（替代 Electron 运行时） ----------
+// ---------- 5.5 WebView2 轻壳 ----------
 //
-// Electron 运行时占旧安装包近 2/3 体积（解压后 367 MB），而应用本身只是
-// 「本地 Node 服务 + 浏览器窗口」。现在壳改用 WinForms + 系统 WebView2：
+// 应用本身只是「本地 Node 服务 + 浏览器窗口」。壳用 WinForms + 系统 WebView2：
 // 壳本体不到 5 MB，浏览器内核由系统 Edge 提供，安装包整体可压到 100 MB 以内。
 
 log('准备 WebView2 SDK')

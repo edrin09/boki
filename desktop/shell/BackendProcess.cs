@@ -152,7 +152,7 @@ namespace BokiShell
         }
 
         /// <summary>
-        /// 环境变量与旧 Electron 壳（src/server.js 的 buildEnv）逐项对齐：
+        /// 环境变量说明：
         /// 后端只认这些键，漏一项就会在装完才暴露（例如 BOKI_PLUGINS_DIR 缺失导致
         /// 往 Program Files 写插件目录被 EPERM 拒绝）。
         /// </summary>

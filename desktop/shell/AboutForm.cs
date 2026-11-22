@@ -27,7 +27,7 @@ namespace BokiShell
             BackColor = Color.White;
             try
             {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                Icon = TrayController.LoadAppIcon(16);
             }
             catch
             {

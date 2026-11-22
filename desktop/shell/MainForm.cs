@@ -35,7 +35,7 @@ namespace BokiShell
             BackColor = Color.FromArgb(242, 244, 247);
             try
             {
-                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                Icon = TrayController.LoadAppIcon(32);
             }
             catch
             {
@@ -121,7 +121,7 @@ namespace BokiShell
             }
         }
 
-        /// <summary>重启服务时先切回加载页（与旧 Electron 壳一致）</summary>
+        /// <summary>重启服务时先切回加载页</summary>
         public void ShowLoadingPage()
         {
             ShowLoading();
