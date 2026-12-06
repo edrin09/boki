@@ -49,7 +49,7 @@ Function ContactPageCreate
   ; logo 位图随安装包分发，页面创建前释放到 $PLUGINSDIR 供 nsDialogs 显示
   ; （/oname 与源路径同引号串；源文件绝对路径由 build-package.mjs 写入占位符）
   InitPluginsDir
-  File "/oname=$PLUGINSDIR\boki-logo.bmp" "D:\wwwroot\boki\desktop\build\installer-logo.bmp"
+  File "/oname=$PLUGINSDIR\boki-logo.bmp" "BOKI_LOGO_PATH_PLACEHOLDER"
 
   nsDialogs::Create 1018
   Pop $ContactDlg
