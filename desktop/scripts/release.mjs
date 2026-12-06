@@ -4,21 +4,29 @@
  *
  * 前置（本机）：
  *   - git 远程已配好（origin=GitHub, gitee=Gitee）且可推送
- *   - GitHub CLI `gh` 已登录：gh auth login
+ *   - GitHub 二选一即可（无需安装 gh）：
+ *       a) 装了 GitHub CLI 且已 gh auth login → 优先走 gh
+ *       b) 只有令牌 → 走 GitHub REST API（lib/github-release.mjs，含代理支持）
+ *          令牌来源：环境变量 GITHUB_TOKEN / GH_TOKEN，或 .env 文件里的同名键
  *   - Gitee 令牌：桌面端 desktop/.env、仓库根 .env，或全局共享
  *     D:\wwwroot\push-tools\.git-tokens.env（GITEE_TOKEN=xxx），三处按优先级覆盖
  *     （旧位置 D:\wwwroot\.git-tokens.env 仍兼容，见 push-tools/README.md）
+ *   - 网络：若直连 api.github.com 不通，设置 HTTPS_PROXY=http://127.0.0.1:port
+ *     （脚本自动识别 HTTPS_PROXY/HTTP_PROXY/NO_PROXY，与 push-tools 行为一致）
  *
  * 用法：
  *   node scripts/release.mjs                 # 全量：构建 + 发布
  *   node scripts/release.mjs --skip-build    # release/ 下已有 exe 时，只发布
  *   node scripts/release.mjs --dry-run       # 仅打印将执行的操作，不实际发布
+ *   node scripts/release.mjs --gh            # 强制走 gh CLI（装了但想显式指定时）
+ *   node scripts/release.mjs --api           # 强制走 REST API（跳过 gh）
  */
 
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { publishGitHubRelease } from './lib/github-release.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const desktopDir = path.resolve(__dirname, '..')
@@ -30,6 +38,8 @@ const releaseDir = process.env.RELEASE_DIR
 const args = process.argv.slice(2)
 const skipBuild = args.includes('--skip-build')
 const dryRun = args.includes('--dry-run')
+const forceGh = args.includes('--gh')
+const forceApi = args.includes('--api')
 
 // 读取 .env（desktop/.env、仓库根 .env、全局共享 .git-tokens.env），仅填充未设置的变量
 function loadEnv() {
@@ -115,21 +125,46 @@ if (!dryRun) {
   if (p2.status !== 0) log(`⚠️ 推送 tag 到 gitee 失败（可能已存在）：${(p2.stderr || '').trim()}`)
 }
 
-// ---- 3. GitHub Release ----
+// ---- 3. GitHub Release（gh 优先，缺失/未登录自动降级到 REST）----
 log('创建 GitHub Release 并上传安装包')
 if (dryRun) {
-  log(`(dry-run) gh release create ${TAG} ${exePath} --repo ${GITHUB_REPO} --title "BOKI ${VERSION}"`)
+  log(`(dry-run) 创建 Release ${TAG} 并上传 ${exeName}（${forceApi ? 'REST API' : '有 gh 走 gh，否则走 REST'}）`)
 } else {
-  if (runOut('gh', ['--version']).status !== 0) fail('未找到 GitHub CLI（gh），请先安装并用 gh auth login 登录')
-  const notes = releaseNotes
-  const r = runOut('gh', [
-    'release', 'create', TAG, exePath,
-    '--repo', GITHUB_REPO,
-    '--title', `BOKI ${VERSION}`,
-    '--notes', notes,
-  ])
-  if (r.status !== 0) fail(`gh release create 失败：${(r.stderr || '').trim()}`)
-  log('GitHub Release 创建完成')
+  const hasGh = !forceApi && (forceGh || runOut('gh', ['--version']).status === 0)
+  let via = ''
+  if (hasGh) {
+    const r = runOut('gh', [
+      'release', 'create', TAG, exePath,
+      '--repo', GITHUB_REPO,
+      '--title', `BOKI ${VERSION}`,
+      '--notes', releaseNotes,
+    ])
+    if (r.status === 0) via = 'gh CLI'
+    else if (forceGh) fail(`gh release create 失败：${(r.stderr || '').trim()}`)
+    else log(`⚠️ gh release create 失败（可能未登录），改用 REST API：${(r.stderr || '').trim().slice(0, 200)}`)
+  } else if (forceApi) {
+    log('按 --api 指定，走 GitHub REST API')
+  } else {
+    log('未检测到 gh CLI，改用 GitHub REST API')
+  }
+  if (!via) {
+    const headSha = (runOut('git', ['rev-parse', 'HEAD'], { cwd: repoRoot }).stdout || '').trim()
+    try {
+      const res = await publishGitHubRelease({
+        repo: GITHUB_REPO,
+        tag: TAG,
+        title: `BOKI ${VERSION}`,
+        notes: releaseNotes,
+        exePath,
+        targetCommitish: headSha || undefined,
+        log,
+      })
+      via = res.reused ? 'REST API（复用已有 Release）' : 'REST API'
+    } catch (e) {
+      fail(e.message)
+    }
+  }
+  log(`GitHub Release 完成（${via}）：https://github.com/${GITHUB_REPO}/releases/tag/${TAG}`)
 }
 
 // ---- 4. Gitee 发行版 ----
