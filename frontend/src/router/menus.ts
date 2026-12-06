@@ -18,7 +18,6 @@ export interface MenuNode {
 /** 内核分组的默认标题（插件只给 group、且分组不存在时使用） */
 const GROUP_TITLES: Record<string, string> = {
   dashboard: '工作台',
-  receipts: 'AI 智能记账',
   voucher: '凭证管理',
   cash: '资金往来',
   books: '账簿查询',
@@ -41,13 +40,6 @@ export const MENUS: MenuNode[] = [
     // 单页入口由 report-pack 插件贡献（dashboard 不是内核页面）
     group: 'dashboard',
     single: true,
-  },
-  {
-    title: 'AI 智能记账',
-    icon: 'MagicStick',
-    group: 'receipts',
-    permission: 'receipts',
-    children: [],
   },
   {
     title: '凭证管理',

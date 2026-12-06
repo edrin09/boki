@@ -463,94 +463,6 @@ export const PERMISSION_SEED: SeedPermissionNode[] = [
     ],
   },
   {
-    code: 'receipts',
-    name: 'AI 智能记账',
-    module: 'receipts',
-    type: PermissionType.MENU,
-    path: '/receipts/workbench',
-    icon: 'MagicStick',
-    sort: 36,
-    children: [
-      {
-        code: 'receipts:workbench',
-        name: '上传记账',
-        module: 'receipts',
-        type: PermissionType.MENU,
-        path: '/receipts/workbench',
-        sort: 1,
-      },
-      {
-        code: 'receipts:rules',
-        name: '归类规则',
-        module: 'receipts',
-        type: PermissionType.MENU,
-        path: '/receipts/rules',
-        sort: 2,
-      },
-      {
-        // 单据类型的声明式配置：只改「叫什么、怎么说、要不要必填」，
-        // 改不了执行逻辑（新增类型仍要插件发版）。
-        code: 'receipts:ai-config',
-        name: 'AI 单据配置',
-        module: 'receipts',
-        type: PermissionType.MENU,
-        path: '/receipts/ai-doc-config',
-        sort: 3,
-      },
-      {
-        code: 'receipts:ai-config:write',
-        name: '修改 AI 单据配置',
-        module: 'receipts',
-        type: PermissionType.ACTION,
-        sort: 16,
-      },
-      {
-        code: 'receipt:list',
-        name: '查看票据',
-        module: 'receipts',
-        type: PermissionType.ACTION,
-        sort: 10,
-      },
-      {
-        code: 'receipt:confirm',
-        name: '生成草稿与确认入账',
-        module: 'receipts',
-        type: PermissionType.ACTION,
-        sort: 11,
-      },
-      {
-        code: 'receipt:rule',
-        name: '维护归类规则',
-        module: 'receipts',
-        type: PermissionType.ACTION,
-        sort: 12,
-      },
-      {
-        code: 'receipt:delete',
-        name: '删除票据',
-        module: 'receipts',
-        type: PermissionType.ACTION,
-        sort: 13,
-      },
-      {
-        // 语音通道：原独立插件 ai-voice 已并入本插件，权限码随之收口到 receipts 下。
-        // use 只能预演，commit 才允许把指令变成业务单据。
-        code: 'receipts:voice:use',
-        name: '使用 AI 一句话指令',
-        module: 'receipts',
-        type: PermissionType.ACTION,
-        sort: 14,
-      },
-      {
-        code: 'receipts:voice:commit',
-        name: 'AI 指令确认入账',
-        module: 'receipts',
-        type: PermissionType.ACTION,
-        sort: 15,
-      },
-    ],
-  },
-  {
     code: 'reports',
     name: '财务报表',
     module: 'reports',
@@ -1068,28 +980,53 @@ export const PERMISSION_SEED: SeedPermissionNode[] = [
     type: PermissionType.MENU,
     path: '/voice',
     icon: 'Microphone',
-    sort: 60,
+    sort: 36,
     children: [
       {
         code: 'voice:use',
-        name: '使用语音助手',
+        name: '使用语音助手（查询 / 导出）',
         module: 'voice',
         type: PermissionType.ACTION,
         path: '/voice',
         sort: 1,
       },
+      {
+        // 统一 AI 入口的写权限：一句话指令、上传文件生成草稿、确认入账都收口在这里。
+        // 原「AI 智能记账」独立插件已下线，票据/语音两条通道合并到语音助手。
+        code: 'voice:commit',
+        name: '语音助手确认入账（记账 / 上传票据）',
+        module: 'voice',
+        type: PermissionType.ACTION,
+        path: '/voice',
+        sort: 2,
+      },
     ],
   },
-  // 说明：语音助手（voice）只负责只读查询与播报。
-  // 一句话记账/发工资/加人/改凭证/审凭证已并入「AI 智能记账」(receipts)，
-  // 对应权限码 receipts:voice:use / receipts:voice:commit 挂在 receipts 节点下。
+  // 说明：语音助手（voice）是统一 AI 入口：查账/导出只读，记账/上传票据一律先出草稿，
+  // voice:commit 才允许确认入账。
 ]
 
 /**
  * 已废弃的权限码：仍留在老库里但种子已不再定义，启动时清理。
  * 清理时必须先解绑角色关联，避免权限树出现指向不存在菜单的死节点。
  */
-export const OBSOLETE_PERMISSION_CODES = ['ai-voice', 'ai-voice:use', 'ai-voice:commit']
+export const OBSOLETE_PERMISSION_CODES = [
+  'ai-voice',
+  'ai-voice:use',
+  'ai-voice:commit',
+  // 「AI 智能记账」(receipts) 独立插件已并入语音助手：整组权限码作废
+  'receipts',
+  'receipts:workbench',
+  'receipts:rules',
+  'receipts:ai-config',
+  'receipts:ai-config:write',
+  'receipts:voice:use',
+  'receipts:voice:commit',
+  'receipt:list',
+  'receipt:rule',
+  'receipt:confirm',
+  'receipt:delete',
+]
 
 /**
  * 角色种子定义：权限 code 精确匹配；admin 使用通配 *（实际分配全部权限）
@@ -1165,13 +1102,6 @@ export const ROLE_SEED: Array<{
       'hr:payroll:approve',
       'hr:payroll:pay',
       'hr:payroll:delete',
-      'receipts',
-      'receipts:workbench',
-      'receipts:rules',
-      'receipt:list',
-      'receipt:confirm',
-      'receipt:rule',
-      'receipt:delete',
       'books',
       'books:ledger',
       'books:sub-ledger',
@@ -1222,12 +1152,8 @@ export const ROLE_SEED: Array<{
       'company:view',
       'voice',
       'voice:use',
-      // AI 智能记账的语音通道：会计默认可用（写入仍受 voucher:create / voucher:audit / hr:* 二次校验）
-      'receipts:voice:use',
-      'receipts:voice:commit',
-      // 单据类型的展示与口语别名：会计自己维护，改不了执行逻辑
-      'receipts:ai-config',
-      'receipts:ai-config:write',
+      // 语音助手的写通道：会计默认可用（写入仍受 voucher:create / voucher:audit / hr:* 二次校验）
+      'voice:commit',
     ],
   },
   {
@@ -1265,9 +1191,8 @@ export const ROLE_SEED: Array<{
       'hr:loan:approve',
       'hr:loan:repay',
       'hr:payroll',
-      'receipts',
-      'receipts:workbench',
-      'receipt:list',
+      'voice',
+      'voice:use',
       'books',
       'books:ledger',
       'books:sub-ledger',
@@ -1293,9 +1218,8 @@ export const ROLE_SEED: Array<{
       'hr:expense-claim',
       'hr:loan',
       'hr:payroll',
-      'receipts',
-      'receipts:workbench',
-      'receipt:list',
+      'voice',
+      'voice:use',
       'books',
       'books:ledger',
       'books:sub-ledger',

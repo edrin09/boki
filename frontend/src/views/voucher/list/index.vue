@@ -503,7 +503,11 @@
             <el-table-column type="expand">
               <template #default="{ row }">
                 <div class="aux-voucher-entries">
-                  <div v-for="(e, i) in row.entries" :key="i" class="aux-voucher-entries__line">
+                  <div
+                    v-for="(e, i) in row.entries"
+                    :key="i"
+                    :class="['aux-voucher-entries__line', { 'is-other': e.related === false }]"
+                  >
                     <span class="aux-voucher-entries__summary">{{ e.summary || '-' }}</span>
                     <span class="aux-voucher-entries__account">{{ e.accountCode }} {{ e.accountName }}</span>
                     <span class="aux-voucher-entries__amount">
@@ -579,7 +583,8 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Search, Download, Paperclip } from '@element-plus/icons-vue'
-import { voucherApi, receiptApi, partnerApi, employeeApi, projectApi, pluginApi, get, download as downloadFile } from '@/api'
+import { voucherApi, partnerApi, employeeApi, projectApi, pluginApi, get, download as downloadFile } from '@/api'
+import { recordFileUrl } from '@/api/voice'
 import service from '@/api/http'
 import { confirmDelete, ok, usePagedList } from '@/composables/useList'
 import { exportExcel } from '@/utils/export'
@@ -802,7 +807,7 @@ async function openReceiptPreview(voucher: any) {
   const receipt = voucher.sourceReceipt
   if (!receipt) return
   try {
-    const res = await service.get(receiptApi.fileUrl(receipt.id), { responseType: 'blob' })
+    const res = await service.get(recordFileUrl(receipt.id), { responseType: 'blob' })
     const blob = res.data instanceof Blob ? res.data : new Blob([res.data])
     receiptIsPdf.value = blob.type === 'application/pdf' || /\.pdf$/i.test(receipt.fileName ?? '')
     receiptUrl.value = URL.createObjectURL(blob)
@@ -1311,6 +1316,16 @@ onMounted(load)
 
     &:last-child {
       border-bottom: none;
+    }
+
+    // 本凭证里与该档案无关的分录（税金行、银行存款行等）：展开仍显示，
+    // 但压淡呈现，避免和「这条往来实际发生的分录」混淆
+    &.is-other {
+      .aux-voucher-entries__summary,
+      .aux-voucher-entries__account,
+      .aux-voucher-entries__amount {
+        opacity: 0.5;
+      }
     }
   }
 

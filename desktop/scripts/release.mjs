@@ -5,7 +5,9 @@
  * 前置（本机）：
  *   - git 远程已配好（origin=GitHub, gitee=Gitee）且可推送
  *   - GitHub CLI `gh` 已登录：gh auth login
- *   - Gitee 令牌：令牌：令牌：令牌：令牌：令牌：令牌：令牌：令牌：令牌：令牌：令牌：令牌：令牌：令牌：令牌：令牌：令牌：desktop/.env 或仓库根 .env，或全局共享 D:\wwwroot\.git-tokens.env：GITEE_TOKEN=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+ *   - Gitee 令牌：桌面端 desktop/.env、仓库根 .env，或全局共享
+ *     D:\wwwroot\push-tools\.git-tokens.env（GITEE_TOKEN=xxx），三处按优先级覆盖
+ *     （旧位置 D:\wwwroot\.git-tokens.env 仍兼容，见 push-tools/README.md）
  *
  * 用法：
  *   node scripts/release.mjs                 # 全量：构建 + 发布
@@ -29,10 +31,14 @@ const args = process.argv.slice(2)
 const skipBuild = args.includes('--skip-build')
 const dryRun = args.includes('--dry-run')
 
-// 读取 .env（desktop/.env、仓库根 .env、全局共享 *.git-tokens.env），仅填充未设置的变量
+// 读取 .env（desktop/.env、仓库根 .env、全局共享 .git-tokens.env），仅填充未设置的变量
 function loadEnv() {
-  const sharedTokens = path.resolve(repoRoot, '..', '.git-tokens.env')
-  for (const p of [path.join(desktopDir, '.env'), path.join(repoRoot, '.env'), sharedTokens]) {
+  // 令牌文件：新位置 wwwroot/push-tools/.git-tokens.env 优先，旧位置 wwwroot 根目录保留兼容
+  const sharedTokenFiles = [
+    path.resolve(repoRoot, '..', 'push-tools', '.git-tokens.env'),
+    path.resolve(repoRoot, '..', '.git-tokens.env'),
+  ]
+  for (const p of [path.join(desktopDir, '.env'), path.join(repoRoot, '.env'), ...sharedTokenFiles]) {
     if (!fs.existsSync(p)) continue
     for (const line of fs.readFileSync(p, 'utf8').split('\n')) {
       const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/)
@@ -91,7 +97,10 @@ if (!skipBuild) {
   log('跳过构建（--skip-build）')
 }
 if (!fs.existsSync(exePath)) fail(`未找到安装包：${exePath}（去掉 --skip-build 先构建，或核对版本号）`)
-log(`安装包就绪：${exePath} (${(fs.statSync(exePath).size / 1024 / 1024).toFixed(1)} MB)`)
+const exeSizeMB = (fs.statSync(exePath).size / 1024 / 1024).toFixed(1)
+log(`安装包就绪：${exePath} (${exeSizeMB} MB)`)
+
+const releaseNotes = `BOKI ${VERSION} Windows 安装包\n\n整包发布：单个 EXE 文件，约 ${exeSizeMB} MB，直接下载安装即可，无需分卷、无需合并。\n\n客户端体积大幅缩减：从首版 411 MB 一路降至本版约 ${exeSizeMB} MB。\n- OCR / 语音识别等大模型运行时下沉到插件，按需安装\n- 打包改用 WebView2 轻壳（Win10 1803+/Win11 自带 WebView2 运行时）\n\n由 ${DEV_NAME} 签名发布。${CONTACT_LINE}`
 
 // ---- 2. 打 tag 并推送双远程 ----
 log(`打标签 ${TAG} 并推送到 origin / gitee`)
@@ -112,7 +121,7 @@ if (dryRun) {
   log(`(dry-run) gh release create ${TAG} ${exePath} --repo ${GITHUB_REPO} --title "BOKI ${VERSION}"`)
 } else {
   if (runOut('gh', ['--version']).status !== 0) fail('未找到 GitHub CLI（gh），请先安装并用 gh auth login 登录')
-  const notes = `BOKI ${VERSION} Windows 安装包\n\n离线一体式安装包（自带 Node 运行时，无需联网、无需预装环境），装完即用。由 ${DEV_NAME} 签名发布。${CONTACT_LINE}`
+  const notes = releaseNotes
   const r = runOut('gh', [
     'release', 'create', TAG, exePath,
     '--repo', GITHUB_REPO,
@@ -126,12 +135,12 @@ if (dryRun) {
 // ---- 4. Gitee 发行版 ----
 log('创建 Gitee 发行版并上传安装包')
 if (!GITEE_TOKEN) {
-  log('未配置 GITEE_TOKEN，跳过 Gitee（在 D:\\wwwroot\\D:\\wwwroot\\.git-tokensgit-tokens.env 写入 GITEE_TOKEN=xxx 后重试）')
+  log('未配置 GITEE_TOKEN，跳过 Gitee（在 D:\\wwwroot\\push-tools\\.git-tokens.env 写入 GITEE_TOKEN=xxx 后重试）')
 } else if (dryRun) {
   log(`(dry-run) POST gitee releases + 上传 ${exePath}`)
 } else {
   const base = `https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}`
-  const notes = `BOKI ${VERSION} Windows 安装包\n\n离线一体式安装包（自带 Node 运行时，无需联网、无需预装环境），装完即用。由 ${DEV_NAME} 签名发布。${CONTACT_LINE}`
+  const notes = releaseNotes
   const create = await fetch(`${base}/releases?access_token=${GITEE_TOKEN}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

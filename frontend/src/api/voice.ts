@@ -25,8 +25,7 @@ export interface VoiceQueryResult {
 }
 
 /** 语音助手 API：AUDIO 整段上传（Plan B 通道：text 字段直接传文字） */
-export const voiceApi = {
-  status: () => get<{ ready: boolean; modelDir: string; missing: string[]; textFallbackAvailable: boolean }>(
+export const voiceApi = {  status: () => get<{ ready: boolean; modelDir: string; missing: string[]; textFallbackAvailable: boolean }>(
     '/voice/status',
   ),
   queryText: (text: string) => {
@@ -45,4 +44,14 @@ export const voiceApi = {
   },
   downloadExport: (exportId: string, filename?: string) =>
     download(`/voice/export/${exportId}`, undefined, filename),
+}
+
+/**
+ * 原始票据文件地址（凭证列表「查看原始票据」用）。
+ *
+ * 票据能力已并入语音助手（/voice/records），不再有独立的 /receipts 路由；
+ * 需以 responseType=blob 拉取（带鉴权）。
+ */
+export function recordFileUrl(id: string): string {
+  return `/voice/records/${id}/file`
 }

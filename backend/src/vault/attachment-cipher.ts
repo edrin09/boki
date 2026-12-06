@@ -142,7 +142,7 @@ export async function writeAttachment(filePath: string, data: Buffer): Promise<v
 /**
  * 读附件（自动识别密文 / 明文）。
  *
- * 插件（ocr / receipts 等）**必须**走这个接口，不能直接 `fs.readFile`。
+ * 插件（ocr / voice 等）**必须**走这个接口，不能直接 `fs.readFile`。
  */
 export async function readAttachment(filePath: string): Promise<Buffer> {
   const buf = await fs.readFile(filePath)

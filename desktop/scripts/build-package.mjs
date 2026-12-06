@@ -311,7 +311,13 @@ hooksSrc = hooksSrc
   // 官网行是 Link 控件：链接文本即 URL，点击由 ContactOpenSite ExecShell 打开
   // （安装页为精简版，邮箱/电话/微信不再上页，联系方式一律走官网）
   .replace(/(\$\{NSD_CreateLink\}[^\n]*")[^"\n]*("\s*\r?\n\s*Pop \$ContactValSite)/, `$1${CONTACT.officialSite}$2`)
-  .replace(/"BOKI_LOGO_PATH_PLACEHOLDER"/, `"${logoPath}"`)
+  // logo 行：按 `File "/oname=$PLUGINSDIR\boki-logo.bmp" "<源路径>"` 整行匹配，幂等。
+  // 不能只替换占位符——本文件是入库模板，打包会原地回写，占位符首轮就被消耗；
+  // 仓库改名/搬家后旧绝对路径会残留，makensis 报 "no files found"（实测：financial → boki）。
+  .replace(
+    /(File\s+"\/oname=\$PLUGINSDIR\\boki-logo\.bmp"\s+")[^"\n]*("\s*)/,
+    `$1${logoPath}$2`,
+  )
 fs.writeFileSync(hooksPath, UTF8_BOM + hooksSrc)
 
 // 远程插件市场配置：同样每次打包从 .env 重新生成，随包带到用户机器上

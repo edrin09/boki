@@ -73,7 +73,7 @@ export class PluginsService {
     }
 
     // 注意：visiting 只跟踪当前递归路径（进出成对），否则菱形依赖
-    // （如 receipts -> ocr 且 receipts -> hr -> ocr）会被误判成环。
+    // （如 voice -> ocr 且 voice -> hr -> ocr）会被误判成环。
     const resolved = new Map<string, boolean>()
     const resolvable = (id: string, visiting: Set<string>): boolean => {
       const cached = resolved.get(id)

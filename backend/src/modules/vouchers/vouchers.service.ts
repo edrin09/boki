@@ -306,18 +306,23 @@ export class VouchersService {
     const round2 = (n: number) => Number((Number(n) || 0).toFixed(2))
 
     // ---- 1. 相关凭证明细（按凭证归集） ----
-    const entries = await this.entryRepo.find({
+    // 先找出「本档案参与的分录」用于金额合计，再按凭证取回该凭证的全部分录供展开查看。
+    // 只返回相关分录会让展开后的借贷合计看起来不平（税金行、银行存款行被滤掉），
+    // 也和抽屉文案「展开该凭证的全部分录」不符，故展开用全量分录 + related 标记。
+    const relatedEntries = await this.entryRepo.find({
       where: { [conf.entryCol]: id } as any,
       order: { sort: 'ASC' } as any,
     })
-    const voucherIds = Array.from(new Set(entries.map((e) => e.voucherId)))
+    const relatedIds = new Set(relatedEntries.map((e) => e.id))
+    const voucherIds = Array.from(new Set(relatedEntries.map((e) => e.voucherId)))
     const vouchers = voucherIds.length
       ? await this.voucherRepo.find({ where: { id: In(voucherIds) } })
       : []
     const voucherMap = new Map(vouchers.map((v) => [v.id, v]))
+    const entriesByVoucher = await this.loadEntriesByVoucher(voucherIds)
 
     const grouped = new Map<string, any>()
-    for (const e of entries) {
+    for (const e of relatedEntries) {
       const v = voucherMap.get(e.voucherId)
       // 期末结转损益是系统按损益类科目自动生成的，不是这家单位 / 这个人的业务，
       // 混在历史里只会让人以为「这个月又跟对方发生了一笔」
@@ -334,7 +339,14 @@ export class VouchersService {
           remark: v.remark ?? '',
           debit: 0,
           credit: 0,
-          entries: [],
+          entries: (entriesByVoucher.get(v.id) ?? []).map((row) => ({
+            summary: row.summary,
+            accountCode: row.accountCode,
+            accountName: row.accountName,
+            debit: Number(row.debit) || 0,
+            credit: Number(row.credit) || 0,
+            related: relatedIds.has(row.id),
+          })),
         }
         grouped.set(v.id, item)
       }
@@ -342,13 +354,6 @@ export class VouchersService {
       const credit = Number(e.credit) || 0
       item.debit = round2(item.debit + debit)
       item.credit = round2(item.credit + credit)
-      item.entries.push({
-        summary: e.summary,
-        accountCode: e.accountCode,
-        accountName: e.accountName,
-        debit,
-        credit,
-      })
     }
     const voucherList = Array.from(grouped.values()).sort((a, b) =>
       a.voucherDate === b.voucherDate ? b.voucherNo - a.voucherNo : a.voucherDate < b.voucherDate ? 1 : -1,
@@ -937,11 +942,15 @@ export class VouchersService {
         accountId: account.id,
         accountCode: account.code,
         accountName: account.name,
-        partnerId: e.partnerId || null,
-        departmentId: e.departmentId || null,
-        projectId: e.projectId || null,
-        employeeId: e.employeeId || null,
-        employeeName: e.employeeId ? (employeeMap.get(e.employeeId) ?? null) : null,
+        // 反向校验：科目没启用某类辅助核算，就不允许把值写进分录。
+        // 辅助核算决定「往来历史 / 项目台账」的归集范围，多挂一个客户会让
+        // 银行存款、管理费用行混进客户往来里，展开分录也会与凭证不符。
+        partnerId: types.includes('partner') ? e.partnerId || null : null,
+        departmentId: types.includes('department') ? e.departmentId || null : null,
+        projectId: types.includes('project') ? e.projectId || null : null,
+        employeeId: types.includes('employee') ? e.employeeId || null : null,
+        employeeName:
+          types.includes('employee') && e.employeeId ? (employeeMap.get(e.employeeId) ?? null) : null,
         debit: fromCents(d),
         credit: fromCents(c),
         sort: rowNo,

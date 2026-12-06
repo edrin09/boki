@@ -202,51 +202,6 @@ export const ocrApi = {
   },
 }
 
-// ============ 票据智能记账（P15/P17） ============
-export const receiptApi = {
-  /** 票据列表 */
-  list: (params?: Record<string, any>) => get<any>('/receipts', params),
-  detail: (id: string) => get<any>(`/receipts/${id}`),
-  /** 上传并识别票据（支持多文件 / 整个文件夹） */
-  upload: (files: File[], paths?: (string | null)[]) => {
-    const form = new FormData()
-    files.forEach((f) => form.append('files', f))
-    // 文件夹上传时并行提交每个文件的相对路径，与 files 按索引对应；
-    // 后端据此做目录智能判定。不传则全部按「无目录」处理。
-    if (paths?.length) paths.forEach((p) => form.append('paths', p ?? ''))
-    return post<any[]>('/receipts/upload', form)
-  },
-  remove: (id: string) => del(`/receipts/${id}`),
-  /** 修正识别结果（票据类型/进销项方向），仅未入账票据 */
-  update: (id: string, data: { receiptType?: string; direction?: 'input' | 'output' }) =>
-    put<any>(`/receipts/${id}`, data),
-  /** 待确认工作台列表 */
-  pending: (params?: Record<string, any>) => get<any>('/receipts/pending', params),
-  /** 生成凭证草稿 */
-  generateDraft: (id: string) => post<any>(`/receipts/${id}/draft`),
-  /** 修改凭证草稿（改科目/改金额） */
-  updateDraft: (id: string, data: { voucherDate?: string; entries: any[] }) =>
-    put<any>(`/receipts/${id}/draft`, data),
-  /** 确认入账 */
-  confirm: (id: string) => post<any>(`/receipts/${id}/confirm`),
-  /** 批量确认入账 */
-  confirmBatch: (ids: string[]) => post<any>('/receipts/confirm-batch', { ids }),
-  /** 驳回票据 */
-  reject: (id: string, reason?: string) => post<any>(`/receipts/${id}/reject`, { reason }),
-  /** 票据原图地址（带鉴权，需 responseType=blob 拉取） */
-  fileUrl: (id: string) => `/receipts/${id}/file`,
-}
-
-// ============ 归类规则（P17.5） ============
-export const classifyRuleApi = {
-  list: (params?: Record<string, any>) => get<any>('/receipts/rules', params),
-  detail: (id: string) => get<any>(`/receipts/rules/${id}`),
-  create: (data: any) => post('/receipts/rules', data),
-  update: (id: string, data: any) => put(`/receipts/rules/${id}`, data),
-  toggle: (id: string, enabled: number) => put(`/receipts/rules/${id}/toggle`, { enabled }),
-  remove: (id: string) => del(`/receipts/rules/${id}`),
-}
-
 // ============ 基础档案 ============
 export const accountApi = {
   list: (params?: Record<string, any>) => get<any[]>('/accounts', params),
