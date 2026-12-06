@@ -318,7 +318,12 @@ hooksSrc = hooksSrc
     /(File\s+"\/oname=\$PLUGINSDIR\\boki-logo\.bmp"\s+")[^"\n]*("\s*)/,
     `$1${logoPath}$2`,
   )
-fs.writeFileSync(hooksPath, UTF8_BOM + hooksSrc)
+// 生成到 build/（已被 .gitignore 忽略），**不回写入库模板**。
+// 原地回写会让占位符首轮即被消耗、把本机绝对路径提交进仓库；
+// 仓库改名/搬家后旧路径残留，makensis 报 "no files found"（实测：financial → boki）。
+const hooksOutPath = path.join(desktopDir, 'build', 'installer-hooks.generated.nsh')
+fs.mkdirSync(path.dirname(hooksOutPath), { recursive: true })
+fs.writeFileSync(hooksOutPath, UTF8_BOM + hooksSrc)
 
 // 远程插件市场配置：同样每次打包从 .env 重新生成，随包带到用户机器上
 const marketplaceJs = [

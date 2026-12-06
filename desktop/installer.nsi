@@ -2,8 +2,9 @@
 ; BOKI 安装程序（NSIS 3 / Unicode）
 ;
 ; 由 scripts/build-package.mjs 生成 build\installer-vars.nsh 后调用 makensis。
-; 安装页（开发者/联系方式/logo）来自 installer-hooks.nsh 的 customWelcomePage，
-; 其中的值同样由 build-package.mjs 依仓库根 .env 重写。
+; 安装页（开发者/联系方式/logo）来自 installer-hooks.nsh 模板的 customWelcomePage，
+; 打包时按仓库根 .env 重写并生成到 build\installer-hooks.generated.nsh（模板本身保持
+; 占位符、不写入本机路径，build/ 已被 .gitignore 忽略）。
 ;
 ; 应用主体是 resources\server（node 后端）+ 轻壳 BOKI.exe（WinForms + 系统 WebView2）。
 ; ==============================================================================
@@ -21,7 +22,7 @@ SetCompressorDictSize 64
 ; 打包脚本每次构建重新生成的变量（版本号/发布者/stage 目录/输出文件）。
 ; 必须在下方 !ifndef 兜底定义之前引入，否则版本号永远落到 1.1.2 兜底值。
 !include "build\installer-vars.nsh"
-!include "installer-hooks.nsh"
+!include "build\installer-hooks.generated.nsh"
 
 !ifndef APP_VERSION
   !define APP_VERSION "1.1.2"
