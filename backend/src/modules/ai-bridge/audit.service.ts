@@ -7,7 +7,7 @@ import type { TokenPayload } from './protocol'
  * 为什么是普通类而不是 @Injectable：
  * 审计表 `fin_ai_voice_audit` 属于插件表（插件清单里声明），内核不能反向依赖
  * 插件实体。这里只固化「怎么写审计」的逻辑，仓储由调用方在模块里用
- * `useFactory` 注入（见 receipts 的 ai-voice.module.ts），
+ * `useFactory` 注入（见 voice 插件的 ai-ops/ai-voice.module.ts），
  * 既避免插件各写一份审计实现，也不破坏「插件拥有自己的表」这条边界。
  */
 

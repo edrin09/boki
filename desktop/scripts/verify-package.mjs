@@ -38,8 +38,8 @@ const serverDir = path.join(resources, 'server')
 const PORT = Number(process.env.VERIFY_PORT || 19300)
 const BASE = `http://127.0.0.1:${PORT}/api`
 
-/** 出厂必装插件：多公司（建账入口）+ 票据（自动带出 ocr / hr / ai / ai-runtime）+ 语音（ASR） */
-const MARKET_INSTALL = ['multi-company', 'receipts', 'voice']
+/** 出厂必装插件：多公司（建账入口）+ 语音助手（统一 AI 入口，自动带出 ai / ocr / hr / ai-runtime） */
+const MARKET_INSTALL = ['multi-company', 'voice']
 
 let passed = 0
 let failed = 0

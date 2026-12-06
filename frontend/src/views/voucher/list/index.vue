@@ -583,7 +583,8 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Search, Download, Paperclip } from '@element-plus/icons-vue'
-import { voucherApi, receiptApi, partnerApi, employeeApi, projectApi, pluginApi, get, download as downloadFile } from '@/api'
+import { voucherApi, partnerApi, employeeApi, projectApi, pluginApi, get, download as downloadFile } from '@/api'
+import { recordFileUrl } from '@/api/voice'
 import service from '@/api/http'
 import { confirmDelete, ok, usePagedList } from '@/composables/useList'
 import { exportExcel } from '@/utils/export'
@@ -806,7 +807,7 @@ async function openReceiptPreview(voucher: any) {
   const receipt = voucher.sourceReceipt
   if (!receipt) return
   try {
-    const res = await service.get(receiptApi.fileUrl(receipt.id), { responseType: 'blob' })
+    const res = await service.get(recordFileUrl(receipt.id), { responseType: 'blob' })
     const blob = res.data instanceof Blob ? res.data : new Blob([res.data])
     receiptIsPdf.value = blob.type === 'application/pdf' || /\.pdf$/i.test(receipt.fileName ?? '')
     receiptUrl.value = URL.createObjectURL(blob)
