@@ -41,7 +41,7 @@ namespace BokiShell
             Controls.Add(title);
 
             Label subtitle = new Label();
-            subtitle.Text = "离线优先 · 复式记账 · 开源财务软件";
+            subtitle.Text = "离线优先 · 复式记账 · 开放式AI财务软件";
             subtitle.ForeColor = Color.FromArgb(107, 114, 128);
             subtitle.AutoSize = true;
             subtitle.Location = new Point(22, 50);

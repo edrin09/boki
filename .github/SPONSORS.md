@@ -1,6 +1,6 @@
 # BOKI 赞助方案（SPONSORS）
 
-> BOKI 是离线优先的开源财务软件（内核 AGPL-3.0），靠社区支持长期维护。
+> BOKI 是离线优先的开放式AI财务软件（内核 AGPL-3.0），靠社区支持长期维护。
 > 赞助不影响技术决策、不换取代码投票权（见 [GOVERNANCE.md](./GOVERNANCE.md)）。
 > 官网（GitHub Pages）：<https://edrin09.github.io/boki/>（赞助页：<https://edrin09.github.io/boki/sponsor.html>；将来注册自定义域名后可整体替换）
 

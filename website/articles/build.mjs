@@ -359,7 +359,7 @@ function shell({ title, desc, body, crumb, slug }) {
   <button class="copy" id="copyMd" data-md="md/${slug}.md">复制 Markdown 原文</button>
 </header>
 ${body}
-<footer>BOKI · 开源财务软件 · 内核 AGPL-3.0 / 官方插件 Apache-2.0 · 文中数据均可自行验证</footer>
+<footer>BOKI · 开放式AI财务软件 · 内核 AGPL-3.0 / 官方插件 Apache-2.0 · 文中数据均可自行验证</footer>
 <script>
 (function () {
   var btn = document.getElementById('copyMd')
@@ -506,7 +506,7 @@ ${cards}
     想先看效果？<a href="../index.html#showcase">官网有 72 秒真机录屏</a>。
   </div>
 </main>
-<footer>BOKI · 开源财务软件 · 内核 AGPL-3.0 / 官方插件 Apache-2.0</footer>
+<footer>BOKI · 开放式AI财务软件 · 内核 AGPL-3.0 / 官方插件 Apache-2.0</footer>
 </body>
 </html>
 `

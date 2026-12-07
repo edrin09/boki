@@ -74,7 +74,7 @@ Function ContactPageCreate
   SendMessage $ContactLblPublisher 0x0030 $ContactFontBold 0  ; 0x0030 = WM_SETFONT
 
   ; —— 软件名称与定位 ——
-  ${NSD_CreateLabel} 0 50u 100% 10u "BOKI · 离线优先 · 复式记账"
+  ${NSD_CreateLabel} 0 50u 100% 10u "BOKI开放式AI财务软件 · 离线优先 · 复式记账"
   Pop $ContactLblTitle
 
   ; —— 官网（更多信息与联系方式一律走官网；URL 由 build-package.mjs 依 .env 重写）——

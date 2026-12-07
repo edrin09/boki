@@ -94,7 +94,7 @@ footer a{color:var(--slate)}
   </div>
   <nav class="toc"><div class="toc-t">本文目录</div><ol class="num"><li><a href="#第一版-非常天真">第一版：非常天真</a></li><li><a href="#锁一-草稿闸门-让-ai-直接过账-写不出来">锁一：草稿闸门 —— 让「AI 直接过账」写不出来</a></li><li><a href="#锁二-一次性令牌-让-替别人确认-失效">锁二：一次性令牌 —— 让「替别人确认」失效</a></li><li><a href="#锁三-只读-mcp-让外部-ai-能查不能改">锁三：只读 MCP —— 让外部 AI 能查不能改</a></li><li><a href="#代价">代价</a></li><li><a href="#现在做到哪了">现在做到哪了</a></li><li><a href="#你可以自己验三条">你可以自己验三条</a></li></ol></nav>
   <article>
-<p>先交代背景：我做了个开源财务软件（BOKI，复式记账 + 凭证 + 报表），去年底开始琢磨着把 AI 接进去。</p>
+<p>先交代背景：我做了个开放式AI财务软件（BOKI，复式记账 + 凭证 + 报表），去年底开始琢磨着把 AI 接进去。</p>
 <p>动机特别朴素——我自己记账最烦的不是做账，是<strong>录入</strong>。一张报销单，摘要、科目、金额、日期、往来单位，五个字段来回点。如果有 AI，我说一句「陈晓报销客户拜访打车费 128，现金付的」，它把卡片填好，我点一下确认，这事就完了。</p>
 <p>做完之后效果确实可以。但真正花时间的地方不是「让它听懂」，而是<strong>让它别乱动</strong>。这篇就聊后面这段。</p>
 <hr>
@@ -218,7 +218,7 @@ $ curl -s -X POST .../api/mcp -d '{<span class="tok-s">&quot;method&quot;</span>
     <a class="btn primary" href="https://github.com/edrin09/boki" target="_blank" rel="noopener">在 GitHub 上看代码</a>
   </div>
 </main>
-<footer>BOKI · 开源财务软件 · 内核 AGPL-3.0 / 官方插件 Apache-2.0 · 文中数据均可自行验证</footer>
+<footer>BOKI · 开放式AI财务软件 · 内核 AGPL-3.0 / 官方插件 Apache-2.0 · 文中数据均可自行验证</footer>
 <script>
 (function () {
   var btn = document.getElementById('copyMd')

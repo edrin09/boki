@@ -4,7 +4,7 @@
       <div class="login__brand">
         <img class="login__logo" src="/boki-mark.svg" alt="BOKI" />
         <h1 class="login__title">BOKI</h1>
-        <p class="login__subtitle">开源财务软件 · 复式记账 · 凭证管理 · 账簿报表</p>
+        <p class="login__subtitle">开放式AI财务软件 · 复式记账 · 凭证管理 · 账簿报表</p>
       </div>
 
       <el-form

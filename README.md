@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/boki-lockup.svg" width="360" alt="BOKI — 开源财务软件" />
+  <img src="assets/boki-lockup.svg" width="360" alt="BOKI开放式AI财务软件" />
 </p>
 
-<h1 align="center">BOKI — 开放式 AI 的开源财务软件</h1>
+<h1 align="center">BOKI开放式AI财务软件</h1>
 
 <p align="center">
   <strong>开放式 AI · 离线可跑 · AI 只写草稿，数据不出门</strong>
@@ -31,7 +31,7 @@
 
 ## BOKI 是什么
 
-**一套装在自己电脑上的开源财务软件：录入凭证、出报表、管多家公司，AI 帮你记账，数据库整库加密，断网也能用。**
+**一套装在自己电脑上的开放式AI财务软件：录入凭证、出报表、管多家公司，AI 帮你记账，数据库整库加密，断网也能用。**
 
 - **给谁用**：小微企业、个体工商户、代理记账公司，以及要求数据不出内网的团队
 - **凭什么**：库文件被拷走也打不开（SQLCipher 整库加密）；没有云端、没有埋点、没有遥测，数据外传 **0 字节**
