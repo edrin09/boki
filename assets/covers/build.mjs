@@ -13,7 +13,7 @@ const CHROME = 'C:/Program Files/Google/Chrome/Application/chrome.exe'
 const covers = [
   {
     file: 'cover-main',
-    kicker: '开放式 AI · 开源财务软件',
+    kicker: 'BOKI开放式AI财务软件',
     title: ['模型你选', '数据不出门', 'AI 只写草稿'],
     grad: 2,
     size: 64,

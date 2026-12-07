@@ -30,7 +30,7 @@ export class MetaController {
       version = ''
     }
     return {
-      appTitle: process.env.APP_TITLE || 'BOKI',
+      appTitle: process.env.APP_TITLE || 'BOKI开放式AI财务软件',
       officialSite: process.env.OFFICIAL_SITE || '',
       publisher: process.env.PUBLISHER_NAME || '',
       email: process.env.CONTACT_EMAIL || '',

@@ -37,7 +37,7 @@ SetCompressorDictSize 64
   !define OUT_FILE "release\BOKI-Setup-${APP_VERSION}.exe"
 !endif
 
-Name "BOKI"
+Name "BOKI开放式AI财务软件"
 OutFile "${OUT_FILE}"
 InstallDir "$PROGRAMFILES64\BOKI"
 InstallDirRegKey HKLM "Software\BOKI" "InstallDir"
@@ -53,17 +53,17 @@ Icon "build\icon.ico"
 UninstallIcon "build\icon.ico"
 
 VIProductVersion "${APP_VERSION}.0"
-VIAddVersionKey /LANG=2052 "ProductName" "BOKI"
+VIAddVersionKey /LANG=2052 "ProductName" "BOKI开放式AI财务软件"
 VIAddVersionKey /LANG=2052 "CompanyName" "${APP_PUBLISHER}"
-VIAddVersionKey /LANG=2052 "FileDescription" "BOKI 安装程序"
+VIAddVersionKey /LANG=2052 "FileDescription" "BOKI开放式AI财务软件 安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${APP_VERSION}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright © ${APP_PUBLISHER}"
 
 !define MUI_ICON "build\icon.ico"
 !define MUI_UNICON "build\icon.ico"
 !define MUI_ABORTWARNING
-!define MUI_WELCOMEPAGE_TITLE "欢迎安装 BOKI"
-!define MUI_WELCOMEPAGE_TEXT "本向导将引导您完成 BOKI 的安装。$\r$\n$\r$\n软件为本地部署：数据保存在 C:\ProgramData\BOKI，卸载不会删除账套数据。"
+!define MUI_WELCOMEPAGE_TITLE "欢迎安装 BOKI开放式AI财务软件"
+!define MUI_WELCOMEPAGE_TEXT "本向导将引导您完成 BOKI开放式AI财务软件的安装。$\r$\n$\r$\n软件为本地部署：数据保存在 C:\ProgramData\BOKI，卸载不会删除账套数据。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\BOKI.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "立即启动 BOKI"
 
@@ -93,7 +93,7 @@ Section "BOKI" SEC_MAIN
 
   SetRegView 64
   WriteRegStr HKLM "Software\BOKI" "InstallDir" "$INSTDIR"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\BOKI" "DisplayName" "BOKI"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\BOKI" "DisplayName" "BOKI开放式AI财务软件"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\BOKI" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\BOKI" "Publisher" "${APP_PUBLISHER}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\BOKI" "DisplayIcon" "$INSTDIR\BOKI.exe,0"

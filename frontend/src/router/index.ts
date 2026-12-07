@@ -78,7 +78,7 @@ export function firstAccessiblePath(permissions: string[]): string {
 
 router.beforeEach(async (to, _from, next) => {
   const title = (to.meta?.title as string) || ''
-  document.title = title ? `${title} - BOKI` : 'BOKI'
+  document.title = title ? `${title} - BOKI开放式AI财务软件` : 'BOKI开放式AI财务软件'
 
   const token = getToken()
 
