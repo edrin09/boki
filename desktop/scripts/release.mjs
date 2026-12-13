@@ -179,7 +179,7 @@ if (!GITEE_TOKEN) {
   const create = await fetch(`${base}/releases?access_token=${GITEE_TOKEN}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tag_name: TAG, name: `BOKI ${VERSION}`, body: notes, prerelease: false }),
+    body: JSON.stringify({ tag_name: TAG, name: `BOKI ${VERSION}`, body: notes, prerelease: false, target_commitish: 'main' }),
   })
   const rel = await create.json().catch(() => ({}))
   if (!rel.id) fail(`Gitee 创建发行版失败：${JSON.stringify(rel)}`)

@@ -10,6 +10,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
@@ -43,13 +44,13 @@ const MIRROR = 'https://registry.npmmirror.com'
 const NPM_ENV = {
   ...process.env,
   npm_config_registry: MIRROR,
-  // better-sqlite3 的 prebuild-install 默认从 GitHub Releases 取预编译包，
-  // 国内网络经代理时常被掐断（socket hang up）。一旦取不到，就会退化成
-  // node-gyp 现场编译，或从不可靠来源拿到错版二进制（实测拿到过 ABI 127 的，
-  // 与随包的 Node 24 / ABI 137 对不上，装完才崩）。指向 npmmirror 二进制镜像后
-  // 稳定拿到 node-v137 那一份。变量名由 prebuild-install 的
-  // getEnvPrefix() 规则决定：npm_config_<包名去掉非字母数字>_binary_host_mirror
-  npm_config_better_sqlite3_binary_host_mirror: `${MIRROR}/-/binary/better-sqlite3`,
+  // better-sqlite3（npm alias，实际包为 better-sqlite3-multiple-ciphers fork）的
+  // prebuild-install 默认从 GitHub Releases 取预编译包，国内网络常被掐断 TLS；
+  // 取不到会退化成 node-gyp 现场编译，构建机没有 VS C++ 工作负载时直接失败。
+  // 注意：不能像上游 better-sqlite3 那样指 npmmirror 二进制镜像——fork 不在
+  // npmmirror 的 binary 托管里（实测 404），且 prebuild-install 的环境变量前缀
+  // 按 fork 全名取（npm_config_better_sqlite3_multiple_ciphers_...）。改为在
+  // npm ci 之前预置 prebuild-install 本地缓存，见 seedBetterSqlite3PrebuildCache()。
 }
 
 function log(msg) {
@@ -87,6 +88,104 @@ function runNpm(npmArgs, cwd) {
   const npmCli = path.join(path.dirname(nodeExe()), 'node_modules', 'npm', 'bin', 'npm-cli.js')
   if (!fs.existsSync(npmCli)) fail(`未找到 npm CLI: ${npmCli}`)
   run(nodeExe(), [npmCli, ...npmArgs], { cwd })
+}
+
+// prebuild-install 的缓存目录候选。npm ci 子进程里的 npm_config_cache 由 npm 自己解析
+// 后注入（Windows 默认 LOCALAPPDATA\npm-cache），与构建脚本进程的环境变量未必一致；
+// 因此这里再问一次 `npm config get cache` 的真值。注意必须把「所有」候选目录都铺满：
+// 历史故障就是只写了 APPDATA 一份 + 用 some() 短路判断，子进程实际读 LOCALAPPDATA，
+// 缓存等于没命中，仍然联网（socket hang up）后退化 node-gyp。
+function npmCacheDir() {
+  const npmCli = path.join(path.dirname(nodeExe()), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  if (!fs.existsSync(npmCli)) return null
+  const r = spawnSync(nodeExe(), [npmCli, 'config', 'get', 'cache'], { encoding: 'utf8' })
+  const out = (r.stdout || '').trim()
+  return r.status === 0 && out && path.isAbsolute(out) ? out : null
+}
+
+function prebuildCacheDirs() {
+  const dirs = []
+  const actual = npmCacheDir()
+  if (actual) dirs.push(path.join(actual, '_prebuilds'))
+  if (process.env.npm_config_cache) dirs.push(path.join(process.env.npm_config_cache, '_prebuilds'))
+  if (process.env.LOCALAPPDATA) dirs.push(path.join(process.env.LOCALAPPDATA, 'npm-cache', '_prebuilds'))
+  if (process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, 'npm-cache', '_prebuilds'))
+  return [...new Set(dirs)].filter((d) => path.isAbsolute(d))
+}
+
+/**
+ * 预置 better-sqlite3（fork：better-sqlite3-multiple-ciphers）的预编译包。
+ *
+ * prebuild-install@7.1.2（fork 的 install 脚本）取包顺序，见 download.js：
+ *   1. <npm_config_better_sqlite3_multiple_ciphers_local_prebuilds>/<资产名>，绝对路径，不受 npm 配置影响
+ *   2. <npm_config_cache>/_prebuilds/<sha512(url) 前 6 位>-<资产名>
+ *   3. 联网下载（GitHub Releases）→ 失败则退 node-gyp 源码编译（构建机无 VS C++ 工作负载即失败）
+ *
+ * 两条本地通道都铺：通道 1 固定用 desktop/.cache/prebuilds（随 desktop/* 整体忽略，不入库），
+ * 通道 2 按 `npm config get cache` 的真值 + 常见候选目录全部写一遍。
+ */
+function seedBetterSqlite3PrebuildCache() {
+  const lockPath = path.join(stageServer, 'package-lock.json')
+  const entry = (JSON.parse(fs.readFileSync(lockPath, 'utf8')).packages || {})['node_modules/better-sqlite3']
+  if (!entry || !entry.version) return // lock 结构变化时不兜底，让 npm ci 走原路径
+  const abi = spawnSync(nodeExe(), ['-p', 'process.versions.modules'], { encoding: 'utf8' }).stdout.trim()
+  const fileName = `better-sqlite3-multiple-ciphers-v${entry.version}-node-v${abi}-win32-x64.tar.gz`
+  const url = `https://github.com/m4heshd/better-sqlite3-multiple-ciphers/releases/download/v${entry.version}/${fileName}`
+  const digest = crypto.createHash('sha512').update(url).digest('hex').slice(0, 6)
+  const cacheName = `${digest}-${fileName.replace(/[^a-zA-Z0-9.]+/g, '-')}`
+
+  const localDir = path.join(desktopDir, '.cache', 'prebuilds')
+  const localFile = path.join(localDir, fileName)
+  const dirs = prebuildCacheDirs()
+
+  // 任一通道已有健康包（>100KB）就复用，不必每次构建都走网络。
+  const reusable = [localFile, ...dirs.map((d) => path.join(d, cacheName))].find((f) => {
+    try {
+      return fs.statSync(f).size > 100 * 1024
+    } catch {
+      return false
+    }
+  })
+
+  let buf
+  if (reusable) {
+    log(`拼装预编译包已在本机，跳过下载：${path.basename(reusable)}`)
+    buf = fs.readFileSync(reusable)
+  } else {
+    log(`补齐 better-sqlite3 预编译包：${fileName}`)
+    const sources = ['', 'https://gh-proxy.com/', 'https://ghproxy.net/']
+    for (const prefix of sources) {
+      const r = spawnSync('curl.exe', ['-sSL', '--noproxy', '*', '--max-time', '120', '-o', '-', prefix + url], {
+        encoding: 'buffer',
+        maxBuffer: 64 * 1024 * 1024,
+      })
+      const ok = r.stdout && r.stdout.length > 100 * 1024 && r.stdout[0] === 0x1f && r.stdout[1] === 0x8b
+      if (ok) {
+        buf = r.stdout
+        break
+      }
+      console.log(`  下载源不可用（${prefix || 'GitHub 直连'}，exit=${r.status}）：gzip 魔数不匹配或响应为空`)
+    }
+    if (!buf) {
+      fail(
+        `无法下载 ${fileName}。\n` +
+          `  手动修复：从 https://github.com/m4heshd/better-sqlite3-multiple-ciphers/releases/tag/v${entry.version} ` +
+          `下载该资产，存为 ${localFile}（或 ${dirs[0] || '_prebuilds'} 下的 ${cacheName}）`,
+      )
+    }
+  }
+
+  // 通道 1：local_prebuilds 绝对路径
+  fs.mkdirSync(localDir, { recursive: true })
+  fs.writeFileSync(localFile, buf)
+  NPM_ENV.npm_config_better_sqlite3_multiple_ciphers_local_prebuilds = localDir
+
+  // 通道 2：prebuild-install 的 cache 目录，所有候选全部铺满
+  for (const d of dirs) {
+    fs.mkdirSync(d, { recursive: true })
+    fs.writeFileSync(path.join(d, cacheName), buf)
+  }
+  log(`预编译包已就位：${localFile}（同步 ${dirs.length} 个 npm cache 目录）`)
 }
 
 let cachedNodeExe = null
@@ -354,6 +453,26 @@ if (process.version !== nodeVersion) {
   console.log(`  构建脚本由 ${process.version} 执行，依赖安装统一改用随包的 ${nodeVersion}，避免 ABI 错配`)
 }
 
+// ---------- 0.6 版本号自增 ----------
+
+// 每次打包 patch 位 +1 并写回 desktop/package.json，产物文件名、安装器版本、
+// release.mjs 打 tag 三处读到的都是同一个新版本，机制上杜绝手工忘改导致同名覆盖。
+// 与 boki-market 的 publish-all.mjs（发布前 manifest patch+1）同一策略。
+// 注意：构建失败也会消耗一个版本号（先自增后打包），属预期行为——失败的包不该复用版本。
+function bumpPatchVersion() {
+  const pkgPath = path.join(desktopDir, 'package.json')
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
+  const m = String(pkg.version || '').match(/^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/)
+  if (!m) fail(`desktop/package.json 的 version 不是语义化版本：${pkg.version}`)
+  const oldVersion = pkg.version
+  pkg.version = `${m[1]}.${m[2]}.${Number(m[3]) + 1}`
+  fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n')
+  console.log(`  版本号自增：${oldVersion} → ${pkg.version}`)
+  return pkg.version
+}
+
+const appVersion = bumpPatchVersion()
+
 // ---------- 1. 构建前端 ----------
 
 if (skipWeb) {
@@ -425,6 +544,7 @@ if (skipDeps && fs.existsSync(path.join(stageServer, 'node_modules'))) {
   log('复用已裁剪的生产依赖（--skip-deps）')
 } else {
   log('裁剪生产依赖（npm ci --omit=dev，约 1-3 分钟）')
+  seedBetterSqlite3PrebuildCache()
   rmrf(path.join(stageServer, 'node_modules'))
   runNpm(['ci', '--omit=dev', '--no-audit', '--no-fund'], stageServer)
 }
@@ -499,10 +619,6 @@ run(process.execPath, [path.join(desktopDir, 'scripts', 'make-icon.mjs')])
 
 log('准备 WebView2 SDK')
 const webviewSdk = ensureWebView2Sdk(desktopDir, log, fail)
-
-const appVersion = JSON.parse(
-  fs.readFileSync(path.join(desktopDir, 'package.json'), 'utf8'),
-).version
 
 generateBrand(desktopDir, {
   appTitle: CONTACT.appTitle,
