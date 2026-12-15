@@ -77,7 +77,7 @@
             <td>
               <div class="cell">
                 <el-select
-                  v-if="auxOf(entry).includes('partner') || !!entry.partnerId"
+                  v-if="auxOf(entry).includes('partner') || !!entry.partnerId || isEditableAux"
                   v-model="entry.partnerId"
                   filterable
                   clearable
@@ -92,7 +92,7 @@
             <td>
               <div class="cell">
                 <el-select
-                  v-if="auxOf(entry).includes('department') || !!entry.departmentId || taggable(entry)"
+                  v-if="auxOf(entry).includes('department') || !!entry.departmentId || taggable(entry) || isEditableAux"
                   v-model="entry.departmentId"
                   filterable
                   clearable
@@ -107,7 +107,7 @@
             <td>
               <div class="cell">
                 <el-select
-                  v-if="auxOf(entry).includes('project') || !!entry.projectId"
+                  v-if="auxOf(entry).includes('project') || !!entry.projectId || isEditableAux"
                   v-model="entry.projectId"
                   filterable
                   clearable
@@ -122,7 +122,7 @@
             <td>
               <div class="cell">
                 <el-select
-                  v-if="auxOf(entry).includes('employee') || !!entry.employeeId || taggable(entry)"
+                  v-if="auxOf(entry).includes('employee') || !!entry.employeeId || taggable(entry) || isEditableAux"
                   v-model="entry.employeeId"
                   filterable
                   clearable
@@ -252,6 +252,13 @@ const editId = ref<string>((route.query.id as string) ?? '')
 /** 从其他凭证复制（copyFrom）：预填为一张全新凭证，不带 id */
 const copyFrom = ref<string>((route.query.copyFrom as string) ?? '')
 const isCopy = computed(() => !!copyFrom.value)
+/**
+ * 编辑态允许补挂任意辅助核算维度。
+ * 背景：历史凭证的分录可能挂了「科目当前未声明」的辅助核算（如银行存款挂项目），
+ * 若仅按 auxOf(entry) 控制下拉框显隐，一旦该值为空，用户就再也无法补挂回去。
+ * 编辑态统一暴露四个维度入口，避免「辅助核算加不上去」；必填校验仍由 validate() 按科目声明执行。
+ */
+const isEditableAux = computed(() => !!editId.value)
 
 const form = reactive({
   word: '记',
@@ -314,10 +321,14 @@ function taggable(entry: EntryRow): boolean {
 }
 
 function onAccountChange(entry: EntryRow) {
-  entry.partnerId = ''
-  entry.departmentId = ''
-  entry.projectId = ''
-  entry.employeeId = ''
+  // 编辑态：保留已挂的辅助核算，避免改科目时把历史辅助核算清掉后无法找回。
+  // 新建态：维持原行为，切换科目即清空，防止跨科目误带辅助核算。
+  if (!isEditableAux.value) {
+    entry.partnerId = ''
+    entry.departmentId = ''
+    entry.projectId = ''
+    entry.employeeId = ''
+  }
   fillSummary(entries.value.indexOf(entry))
 }
 

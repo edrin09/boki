@@ -942,15 +942,19 @@ export class VouchersService {
         accountId: account.id,
         accountCode: account.code,
         accountName: account.name,
-        // 反向校验：科目没启用某类辅助核算，就不允许把值写进分录。
-        // 辅助核算决定「往来历史 / 项目台账」的归集范围，多挂一个客户会让
-        // 银行存款、管理费用行混进客户往来里，展开分录也会与凭证不符。
-        partnerId: types.includes('partner') ? e.partnerId || null : null,
-        departmentId: types.includes('department') ? e.departmentId || null : null,
-        projectId: types.includes('project') ? e.projectId || null : null,
-        employeeId: types.includes('employee') ? e.employeeId || null : null,
-        employeeName:
-          types.includes('employee') && e.employeeId ? (employeeMap.get(e.employeeId) ?? null) : null,
+        // 辅助核算保留策略：只要用户在凭证里显式选择、且对应档案存在（上方已校验），
+        // 就原样保留，不再因科目未声明该维度而静默清空。
+        // 科目的「辅助核算声明」表达的是必填约束（见上方 types.includes 检查），
+        // 而业务归属（如某笔收款归属某项目）与科目是否声明是两个独立概念：
+        //   - 科目声明的维度 = 必填，未选则报错；
+        //   - 科目未声明的维度 = 可选，用户挂了就用于项目/往来台账归集。
+        // 历史凭证（如记-0007：银行存款挂项目、应收账款挂项目+往来）依赖此行为，
+        // 旧的反向清空会导致「选了项目保存后项目消失 / 编辑时挂不上」。
+        partnerId: e.partnerId || null,
+        departmentId: e.departmentId || null,
+        projectId: e.projectId || null,
+        employeeId: e.employeeId || null,
+        employeeName: e.employeeId ? (employeeMap.get(e.employeeId) ?? null) : null,
         debit: fromCents(d),
         credit: fromCents(c),
         sort: rowNo,
