@@ -28,7 +28,9 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
-    readonly code?: number,
+    readonly code?: number | string,
+    readonly detail?: any,
+    readonly reasonCode?: string,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -90,7 +92,7 @@ service.interceptors.response.use(
       unauthorizedHandler?.()
       const message = body?.message || '登录已过期，请重新登录'
       ElMessage.error(message)
-      return Promise.reject(new ApiError(message, 401, body?.code))
+      return Promise.reject(new ApiError(message, 401, body?.code, body?.detail, body?.reasonCode))
     }
 
     // 超时/断网等无响应错误：给出可读的中文提示，避免暴露 axios 原始英文
@@ -105,7 +107,7 @@ service.interceptors.response.use(
       (status ? `请求失败（HTTP ${status}）` : error?.message || '网络异常，请检查后端服务')
     ElMessage.error(message)
 
-    return Promise.reject(new ApiError(message, status ?? 0, body?.code))
+    return Promise.reject(new ApiError(message, status ?? 0, body?.code, body?.detail, body?.reasonCode))
   },
 )
 

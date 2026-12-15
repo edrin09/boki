@@ -30,6 +30,7 @@ import { InjectCompanyRepo } from '../../common/company/company-repo.decorator'
 import { requireCompanyId } from '../../common/company/company-context'
 import type { PageResult, PaginationQueryDto } from '../../common/dto/pagination.dto'
 import type { SaveVoucherDto, VoucherEntryDto } from './dto/voucher.dto'
+import { runVoucherGuards } from './voucher-guard.registry'
 
 interface NormalizedEntry {
   summary: string
@@ -517,6 +518,9 @@ export class VouchersService {
     })
     if (entries.length < 2) throw new BadRequestException('原凭证分录异常，无法红冲')
 
+    // 业务侧保护扩展点（如工资发放垫付资金占用锁定），须在生成红冲凭证前拦截
+    await runVoucherGuards(original, 'reverse')
+
     const reversalDate = dto.reversalDate ?? new Date().toISOString().slice(0, 10)
     const originalLabel = `${original.word}-${String(original.voucherNo).padStart(4, '0')}`
     const reason = dto.reason ? `：${dto.reason}` : ''
@@ -697,6 +701,7 @@ export class VouchersService {
       throw new BadRequestException('已审核凭证不可删除，请先反审核')
     }
     await this.assertPeriodOpen(voucher.period, Boolean(options?.allowClosing))
+    await runVoucherGuards(voucher, 'remove')
     await this.entryRepo.delete({ voucherId: id })
     await this.voucherRepo.delete({ id } as any)
     // 联动释放引用该凭证的票据：清关联、状态回退，票据可重新归类入账
@@ -759,6 +764,7 @@ export class VouchersService {
       throw new BadRequestException('仅已审核凭证可以反审核')
     }
     await this.assertPeriodOpen(voucher.period, Boolean(options?.allowClosing))
+    await runVoucherGuards(voucher, 'unapprove')
     voucher.status = VoucherStatus.DRAFT
     voucher.approvedBy = null
     voucher.approvedByName = null
@@ -778,6 +784,7 @@ export class VouchersService {
     if (voucher.status === VoucherStatus.CANCELLED) {
       throw new BadRequestException('该凭证已作废')
     }
+    await runVoucherGuards(voucher, 'cancel')
     voucher.status = VoucherStatus.CANCELLED
     voucher.remark = reason ? `${voucher.remark ?? ''}（作废原因：${reason}）`.trim() : voucher.remark
     const saved = await this.voucherRepo.save(voucher)

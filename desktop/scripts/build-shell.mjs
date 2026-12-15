@@ -187,19 +187,14 @@ export function compileShell(desktopDir, outDir, sdk, log, fail) {
 }
 
 /**
- * 组装安装目录：轻壳 + resources\server + resources\web + WebView2 在线安装器（可选）。
+ * 组装安装目录的附加项：随包 WebView2 在线安装器（可选）。
+ * 轻壳本体由 compileShell 生成，resources\server / resources\web 由 build-package 直接暂存在
+ * stage-shell 下（生产依赖以 junction 挂载持久缓存，不再整树复制）。
  * WebView2 安装器下载失败不阻断打包：目标机绝大多数已随 Edge 安装运行时。
  */
-export function stageShell(desktopDir, outDir, stageServer, stageWeb, log, fail) {
+export function stageShell(desktopDir, outDir, log, fail) {
   const sdkDir = path.join(desktopDir, '.cache', 'webview2', WEBVIEW2_VERSION)
   fs.mkdirSync(outDir, { recursive: true })
-
-  const copyDir = (from, to) => {
-    fs.mkdirSync(path.dirname(to), { recursive: true })
-    fs.cpSync(from, to, { recursive: true, dereference: true })
-  }
-  copyDir(stageServer, path.join(outDir, 'resources', 'server'))
-  copyDir(stageWeb, path.join(outDir, 'resources', 'web'))
 
   const bootstrapper = path.join(sdkDir, 'MicrosoftEdgeWebview2Setup.exe')
   if (!fs.existsSync(bootstrapper)) {

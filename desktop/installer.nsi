@@ -9,12 +9,23 @@
 ; 应用主体是 resources\server（node 后端）+ 轻壳 BOKI.exe（WinForms + 系统 WebView2）。
 ; ==============================================================================
 
-; 压缩与 Unicode 必须在任何 !include / File 之前设定：
-; installer-hooks.nsh 的页面函数里有 File（安装页 logo），一旦先编译进去，
-; SetCompressor 会报 "can't change compressor after data already got compressed"。
 Unicode true
-SetCompressor /SOLID lzma
-SetCompressorDictSize 64
+; 压缩算法由打包脚本用 /DPACK_COMPRESSOR=... 传入（bzip2 快、lzma 小），未传时保持 lzma。
+; 必须在任何 !include / File 之前设定：installer-hooks.nsh 的页面函数里有 File（安装页 logo），
+; 一旦先编译进去，SetCompressor 会报 "can't change compressor after data already got compressed"。
+!ifndef PACK_COMPRESSOR
+  !define PACK_COMPRESSOR "lzma"
+!endif
+!if "${PACK_COMPRESSOR}" == "lzma"
+  SetCompressor /SOLID lzma
+  SetCompressorDictSize 64
+!endif
+!if "${PACK_COMPRESSOR}" == "bzip2"
+  SetCompressor /SOLID bzip2
+!endif
+!if "${PACK_COMPRESSOR}" == "zlib"
+  SetCompressor /SOLID zlib
+!endif
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"

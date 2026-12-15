@@ -1,17 +1,24 @@
 /**
  * 一键出免环境安装包（Setup.exe）
  *
- * 流程：构建前端 → 构建后端 → 裁剪生产依赖 → 暂存 resources → 生成图标 → WebView2 轻壳 → NSIS
+ * 流程：并行构建前端/后端 → 依赖缓存（仅 lock 变化时 npm ci + 瘦身）→ 暂存安装目录
+ *      → 生成图标 → WebView2 轻壳 → NSIS
+ *
+ * 提速要点：
+ * - 前端类型检查、vite 构建与后端 nest build 并行执行；
+ * - 生产依赖装入 desktop/.cache/prod-deps 并持久化，stage-shell 用目录 junction 挂载，
+ *   不再每次 npm ci、瘦身、整树复制（锁文件未变时约省 2 分钟，清理中间目录也只剩轻量文件）；
+ * - NSIS 默认用 bzip2 压缩（约 40s / 66MB），需要最小体积时设 PACK_COMPRESSOR=lzma（约 150s / 44MB）。
  *
  * 用法：
  *   node scripts/build-package.mjs              # 全量
  *   node scripts/build-package.mjs --skip-web   # 跳过前端构建（只改后端时）
- *   node scripts/build-package.mjs --skip-deps  # 复用已裁剪的 node_modules（最快）
+ *   node scripts/build-package.mjs --skip-deps  # 强制复用已裁剪的生产依赖缓存
  */
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
   ensureWebView2Sdk,
@@ -27,9 +34,17 @@ const desktopDir = path.resolve(__dirname, '..')
 const repoRoot = path.resolve(desktopDir, '..')
 const backendDir = path.join(repoRoot, 'backend')
 const frontendDir = path.join(repoRoot, 'frontend')
-const stageDir = path.join(desktopDir, 'stage')
-const stageServer = path.join(stageDir, 'server')
-const stageWeb = path.join(stageDir, 'web')
+// 安装目录（BOKI.exe + resources/server + resources/web）。直接在这里暂存，不再经 stage/ 中转复制。
+const stageShellDir = path.join(desktopDir, 'stage-shell')
+const stageResources = path.join(stageShellDir, 'resources')
+const stageServer = path.join(stageResources, 'server')
+const stageWeb = path.join(stageResources, 'web')
+// 生产依赖持久缓存：node_modules 只在 package-lock 变化时重建；stage 通过 junction 挂载，
+// 避免每次打包重复 npm ci（约 1 分钟）、瘦身（约 20s）与整树复制（约 1 分钟）。
+const DEPS_CACHE_DIR = path.join(desktopDir, '.cache', 'prod-deps')
+const DEPS_CACHE_NODE_MODULES = path.join(DEPS_CACHE_DIR, 'node_modules')
+// 瘦身规则变更时递增，强制重建依赖缓存
+const DEPS_TRIM_VERSION = 1
 // 产物目录默认 release/；RELEASE_DIR 可指向别处，用于旧产物被杀软/索引器长期占用
 // 无法清理时换目录出包（verify-package.mjs / release.mjs 认同一个变量，路径不分叉）。
 const releaseDir = process.env.RELEASE_DIR
@@ -62,19 +77,48 @@ function fail(msg) {
   process.exit(1)
 }
 
-function run(cmd, cmdArgs, opts = {}) {
+function buildEnv(extra) {
   // npm 的 lifecycle 脚本（prebuild-install / node-gyp）用的是 PATH 里的 node，
   // 而不是执行 npm 的那个 node。构建机上 PATH 若是 Node 22，prebuild-install 就会
   // 去拉 node-v127 的 better-sqlite3 预编译包，与随包的 Node 24（ABI 137）对不上。
   // 因此这里无条件把随包 Node 的目录顶到 PATH 最前。
-  const env = {
+  return {
     ...NPM_ENV,
-    ...opts.env,
+    ...extra,
     PATH: `${path.dirname(nodeExe())}${path.delimiter}${process.env.PATH || ''}`,
   }
-  const { env: _env, ...rest } = opts
-  const result = spawnSync(cmd, cmdArgs, { stdio: 'inherit', env, ...rest })
+}
+
+function run(cmd, cmdArgs, opts = {}) {
+  const { env: extraEnv, ...rest } = opts
+  const result = spawnSync(cmd, cmdArgs, { stdio: 'inherit', env: buildEnv(extraEnv), ...rest })
   if (result.status !== 0) fail(`${path.basename(cmd)} ${cmdArgs.join(' ')} 退出码 ${result.status}`)
+}
+
+/** 并行执行多个子进程（stdio 继承），任一失败则整体失败 */
+function runConcurrent(jobs) {
+  return Promise.all(
+    jobs.map(
+      (job) =>
+        new Promise((resolve) => {
+          const child = spawn(job.cmd, job.args, {
+            stdio: 'inherit',
+            env: buildEnv(job.env),
+            cwd: job.cwd,
+          })
+          child.on('error', (err) => {
+            console.error(`[打包] ${job.name} 启动失败：${err.message}`)
+            resolve(-1)
+          })
+          child.on('close', (code) => resolve(code ?? -1))
+        }),
+    ),
+  ).then((codes) => {
+    const failed = jobs.filter((_, i) => codes[i] !== 0)
+    if (failed.length) {
+      fail(`以下构建任务失败（退出码 ${codes.join(', ')}）：${failed.map((j) => j.name).join('、')}`)
+    }
+  })
 }
 
 /**
@@ -124,8 +168,7 @@ function prebuildCacheDirs() {
  * 两条本地通道都铺：通道 1 固定用 desktop/.cache/prebuilds（随 desktop/* 整体忽略，不入库），
  * 通道 2 按 `npm config get cache` 的真值 + 常见候选目录全部写一遍。
  */
-function seedBetterSqlite3PrebuildCache() {
-  const lockPath = path.join(stageServer, 'package-lock.json')
+function seedBetterSqlite3PrebuildCache(lockPath) {
   const entry = (JSON.parse(fs.readFileSync(lockPath, 'utf8')).packages || {})['node_modules/better-sqlite3']
   if (!entry || !entry.version) return // lock 结构变化时不兜底，让 npm ci 走原路径
   const abi = spawnSync(nodeExe(), ['-p', 'process.versions.modules'], { encoding: 'utf8' }).stdout.trim()
@@ -249,8 +292,16 @@ function dirSizeMB(dir) {
   const walk = (p) => {
     for (const entry of fs.readdirSync(p, { withFileTypes: true })) {
       const full = path.join(p, entry.name)
-      if (entry.isDirectory()) walk(full)
-      else if (entry.isFile()) total += fs.statSync(full).size
+      // 用 stat 跟随 junction（stage-shell/resources/server/node_modules 指向依赖缓存），
+      // 否则统计时会把整棵生产依赖算成 0。
+      let st
+      try {
+        st = fs.statSync(full)
+      } catch {
+        continue // 断链的 junction
+      }
+      if (st.isDirectory()) walk(full)
+      else if (st.isFile()) total += st.size
     }
   }
   if (fs.existsSync(dir)) walk(dir)
@@ -266,8 +317,8 @@ function dirSizeMB(dir) {
  * - typescript / ts-node / @types：被 typeorm 的 optional peer 带入，
  *   运行时跑的是 dist 编译产物，不做 TS 即时编译。
  */
-function trimStage() {
-  const nm = path.join(stageServer, 'node_modules')
+function trimStage(baseDir) {
+  const nm = path.join(baseDir, 'node_modules')
 
   rmrf(path.join(nm, '@img', 'sharp-wasm32'))
   rmrf(path.join(nm, '@img', 'sharp-freebsd-wasm32'))
@@ -279,7 +330,7 @@ function trimStage() {
   // 文件级裁剪：运行期不读的 sourcemap / 类型声明 / 文档。
   // 用 cmd del /s 而不是 fs 批量删除：安全壳会拦截 Node 进程内的大批量递归删除。
   // 文件数从 ~1.7 万降到 0.4 万上下，安装耗时下降主要来自这一步。
-  const before = dirSizeMB(stageServer)
+  const before = dirSizeMB(baseDir)
   let removedFiles = 0
   for (const pattern of ['*.map', '*.d.ts', '*.d.mts', '*.d.cts', '*.md', '*.markdown']) {
     const r = spawnSync('cmd.exe', ['/d', '/c', 'del', '/f', '/q', '/s', path.join(nm, pattern)], { encoding: 'utf8' })
@@ -320,8 +371,57 @@ function trimStage() {
   }
 
   console.log(
-    `  已剔除跨平台二进制、GPU 推理库、TS 运行时、sourcemap/类型声明/文档（${before.toFixed(1)} MB → ${dirSizeMB(stageServer).toFixed(1)} MB，删除约 ${removedFiles} 个文件）`,
+    `  已剔除跨平台二进制、GPU 推理库、TS 运行时、sourcemap/类型声明/文档（${before.toFixed(1)} MB → ${dirSizeMB(baseDir).toFixed(1)} MB，删除约 ${removedFiles} 个文件）`,
   )
+}
+
+/**
+ * 构建 / 复用持久化的生产依赖缓存（desktop/.cache/prod-deps）。
+ *
+ * 缓存 key = package.json + package-lock.json + 随包 node 版本/ABI + 瘦身规则版本。
+ * 命中时不执行 npm ci 与瘦身；未命中时在缓存目录内全新安装并瘦身，完成后才写 stamp。
+ */
+function ensureProdDeps(forceRebuild = false) {
+  const pkgPath = path.join(backendDir, 'package.json')
+  const lockPath = path.join(backendDir, 'package-lock.json')
+  const stampPath = path.join(DEPS_CACHE_DIR, 'stamp.json')
+  const abi = spawnSync(nodeExe(), ['-p', 'process.versions.modules'], { encoding: 'utf8' }).stdout.trim()
+  const hash = crypto
+    .createHash('sha256')
+    .update(fs.readFileSync(pkgPath))
+    .update('\0')
+    .update(fs.readFileSync(lockPath))
+    .update('\0')
+    .update(`${nodeVersion}|${abi}|${DEPS_TRIM_VERSION}`)
+    .digest('hex')
+
+  let cachedHash = null
+  try {
+    cachedHash = JSON.parse(fs.readFileSync(stampPath, 'utf8')).hash
+  } catch {
+    // 无缓存或 stamp 损坏：按未命中处理
+  }
+  const cacheExists = fs.existsSync(DEPS_CACHE_NODE_MODULES)
+
+  if (!forceRebuild && skipDeps && cacheExists) {
+    log('复用已瘦身的生产依赖缓存（--skip-deps）')
+    return { reused: true }
+  }
+  if (!forceRebuild && cacheExists && cachedHash === hash) {
+    log('复用生产依赖缓存（package.json / lock 未变化，跳过 npm ci 与瘦身）')
+    return { reused: true }
+  }
+
+  log('构建生产依赖缓存（npm ci --omit=dev + 瘦身，约 1-2 分钟；仅依赖变化后执行）')
+  rmrf(DEPS_CACHE_DIR)
+  fs.mkdirSync(DEPS_CACHE_DIR, { recursive: true })
+  fs.copyFileSync(pkgPath, path.join(DEPS_CACHE_DIR, 'package.json'))
+  fs.copyFileSync(lockPath, path.join(DEPS_CACHE_DIR, 'package-lock.json'))
+  seedBetterSqlite3PrebuildCache(path.join(DEPS_CACHE_DIR, 'package-lock.json'))
+  runNpm(['ci', '--omit=dev', '--no-audit', '--no-fund'], DEPS_CACHE_DIR)
+  trimStage(DEPS_CACHE_DIR)
+  fs.writeFileSync(stampPath, JSON.stringify({ hash, builtAt: new Date().toISOString() }, null, 2) + '\n')
+  return { reused: false }
 }
 
 // ---------- 0.5 应用身份与联系方式（仓库根 .env → 安装页 / 关于对话框 / 签名信息） ----------
@@ -473,22 +573,33 @@ function bumpPatchVersion() {
 
 const appVersion = bumpPatchVersion()
 
-// ---------- 1. 构建前端 ----------
+// ---------- 1. 构建前端与后端（并行） ----------
 
+// 前端类型检查（vue-tsc --noEmit）与 vite 构建互不依赖，拆成两个子进程并行；
+// 后端 nest build 也与前端构建并行。相比串行（vue-tsc 13s + vite 17s + nest 14s）省约一半时间。
+const buildJobs = []
 if (skipWeb) {
   log('跳过前端构建（--skip-web）')
 } else {
-  log('构建前端')
+  log('构建前端与后端（并行）')
   // 先清掉旧 dist：vite 的 emptyOutDir 在其包内做递归删除，
   // 部分安全壳环境会拦截（批量删除保护），预清理后它无事可做。
   rmrf(path.join(frontendDir, 'dist'))
-  runNpm(['run', 'build'], frontendDir)
+  buildJobs.push(
+    {
+      name: '前端类型检查（vue-tsc）',
+      cmd: nodeExe(),
+      args: [path.join(frontendDir, 'node_modules', 'vue-tsc', 'bin', 'vue-tsc.js'), '--noEmit'],
+      cwd: frontendDir,
+    },
+    {
+      name: '前端构建（vite）',
+      cmd: nodeExe(),
+      args: [path.join(frontendDir, 'node_modules', 'vite', 'bin', 'vite.js'), 'build'],
+      cwd: frontendDir,
+    },
+  )
 }
-if (!fs.existsSync(path.join(frontendDir, 'dist', 'index.html'))) {
-  fail('前端产物缺失 frontend/dist/index.html')
-}
-
-// ---------- 2. 构建后端 ----------
 
 // nest build 走 tsc 增量编译（tsconfig.build.tsbuildinfo 落在 dist 内）。
 // 一旦增量状态与实际输出不一致（例如某个 dist 文件被外部删除、
@@ -497,30 +608,42 @@ if (!fs.existsSync(path.join(frontendDir, 'dist', 'index.html'))) {
 // 打包场景要的是「完整可用」，因此先清空 dist 与增量信息，做一次全量编译。
 log('构建后端（全量重编，先清空 dist 与增量缓存）')
 rmrf(path.join(backendDir, 'dist'))
-runNpm(['run', 'build'], backendDir)
+buildJobs.push({
+  name: '后端构建（nest build）',
+  cmd: nodeExe(),
+  args: [path.join(backendDir, 'node_modules', '@nestjs', 'cli', 'bin', 'nest.js'), 'build'],
+  cwd: backendDir,
+})
+await runConcurrent(buildJobs)
+
+if (!fs.existsSync(path.join(frontendDir, 'dist', 'index.html'))) {
+  fail('前端产物缺失 frontend/dist/index.html')
+}
 if (!fs.existsSync(path.join(backendDir, 'dist', 'main.js'))) {
   fail('后端产物缺失 backend/dist/main.js')
 }
 
-// ---------- 3. 暂存 resources/web ----------
+// ---------- 2. 暂存安装目录 → stage-shell ----------
 
-log('暂存前端产物 → stage/web')
-rmrf(stageWeb)
+log('准备安装目录 → stage-shell')
+rmrf(stageShellDir)
+fs.mkdirSync(stageShellDir, { recursive: true })
+
+// 2.1 前端产物
 copyDir(path.join(frontendDir, 'dist'), stageWeb)
-console.log(`  ${dirSizeMB(stageWeb).toFixed(1)} MB`)
+console.log(`  web ${dirSizeMB(stageWeb).toFixed(1)} MB`)
 
-// ---------- 4. 暂存 resources/server ----------
-
-log('暂存后端产物 → stage/server')
+// 2.2 后端产物
+log('暂存后端产物 → stage-shell/resources/server')
 fs.mkdirSync(stageServer, { recursive: true })
 
-// 4.1 构建产物（模型与 AI 运行时由插件市场分发，安装包内不再携带）
+// 构建产物（模型与 AI 运行时由插件市场分发，安装包内不再携带）
 rmrf(path.join(stageServer, 'dist'))
 copyDir(path.join(backendDir, 'dist'), path.join(stageServer, 'dist'))
 // 清掉历史构建残留的模型目录，否则会被原样带进安装包
 rmrf(path.join(stageServer, 'models'))
 
-// 4.1.5 不随包任何插件与本地市场目录。
+// 不随包任何插件与本地市场目录。
 // 新装客户端插件目录为空，插件一律由用户在「插件市场」里从远程市场自行安装；
 // 装好后落在 BOKI_PLUGINS_DIR（桌面端 = ProgramData\BOKI\plugins）。
 // 旧实现曾把 backend/data/plugins 种子和 boki-market/plugins 目录打进包里，
@@ -536,23 +659,23 @@ fs.copyFileSync(
   path.join(stageServer, 'package-lock.json'),
 )
 
-// 4.2 Node 运行时（sidecar 靠它跑，ABI 与预编译原生模块一致）
+// Node 运行时（sidecar 靠它跑，ABI 与预编译原生模块一致）
 fs.copyFileSync(nodeExe(), path.join(stageServer, 'node.exe'))
 
-// 4.3 生产依赖：隔离安装并按 lock 裁剪，剔除 @nestjs/cli、typescript 等开发依赖
-if (skipDeps && fs.existsSync(path.join(stageServer, 'node_modules'))) {
-  log('复用已裁剪的生产依赖（--skip-deps）')
+// 2.3 生产依赖：持久缓存 + junction 挂载。
+// 缓存命中时既不执行 npm ci / 瘦身，也不做整树复制；清理 stage-shell 时 rd 只删 junction，
+// 缓存本体保留给下次打包（Windows 下 rd /s 不会跟随目录 junction）。
+const deps = ensureProdDeps()
+const stagedNodeModules = path.join(stageServer, 'node_modules')
+if (process.platform === 'win32') {
+  fs.symlinkSync(DEPS_CACHE_NODE_MODULES, stagedNodeModules, 'junction')
 } else {
-  log('裁剪生产依赖（npm ci --omit=dev，约 1-3 分钟）')
-  seedBetterSqlite3PrebuildCache()
-  rmrf(path.join(stageServer, 'node_modules'))
-  runNpm(['ci', '--omit=dev', '--no-audit', '--no-fund'], stageServer)
+  copyDir(DEPS_CACHE_NODE_MODULES, stagedNodeModules)
 }
 
-// 4.4 瘦身：剔除与 win32-x64 CPU 推理无关的二进制
-trimStage()
-
-// 4.5 原生模块运行校验：必须用「随包发布的那一个 node.exe」真实加载一次。
+// ---------- 3. 原生模块运行校验 ----------
+//
+// 原生模块运行校验：必须用「随包发布的那一个 node.exe」真实加载一次。
 // 只查文件存在与否不够——构建机的 node 与随包 node 版本不一致时，
 // better-sqlite3 会以 ABI 不匹配（127 vs 137）在装完运行时才崩，而文件一个不少。
 // ⚠️ 依赖以 npm alias 安装的是 better-sqlite3-multiple-ciphers（加密 fork），
@@ -591,28 +714,41 @@ const probeScript = [
   "require('@napi-rs/canvas')",
   "console.log('NATIVE_OK','sqlcipher-functional')",
 ].join(';')
-const probe = spawnSync(path.join(stageServer, 'node.exe'), ['-e', probeScript], {
-  cwd: stageServer,
-  encoding: 'utf8',
-  env: { ...process.env, NODE_ENV: 'production' },
-})
-if (probe.status !== 0 || !(probe.stdout || '').includes('NATIVE_OK')) {
+function runNativeProbe() {
+  const probe = spawnSync(path.join(stageServer, 'node.exe'), ['-e', probeScript], {
+    cwd: stageServer,
+    encoding: 'utf8',
+    env: { ...process.env, NODE_ENV: 'production' },
+  })
+  const ok = probe.status === 0 && (probe.stdout || '').includes('NATIVE_OK')
   const detail = `${probe.stderr || ''}${probe.stdout || ''}`
     .trim()
     .split('\n')
     .slice(0, 12)
     .join('\n  ')
-  fail(`原生依赖无法用随包 node.exe 加载（ABI 不匹配或二进制缺失）：\n  ${detail}`)
+  return { ok, detail }
+}
+
+let probeResult = runNativeProbe()
+if (!probeResult.ok && deps.reused) {
+  // 缓存被外部破坏（如杀软隔离了二进制）时自动重建一次，无需人工清缓存
+  log('依赖缓存未通过原生模块校验，重建缓存后重试')
+  rmrf(DEPS_CACHE_DIR)
+  ensureProdDeps(true)
+  probeResult = runNativeProbe()
+}
+if (!probeResult.ok) {
+  fail(`原生依赖无法用随包 node.exe 加载（ABI 不匹配或二进制缺失）：\n  ${probeResult.detail}`)
 }
 console.log('  原生依赖已用随包 node.exe 实测加载通过')
 console.log(`  server 暂存体积 ${dirSizeMB(stageServer).toFixed(1)} MB`)
 
-// ---------- 5. 图标 ----------
+// ---------- 4. 图标 ----------
 
 log('生成应用图标')
-run(process.execPath, [path.join(desktopDir, 'scripts', 'make-icon.mjs')])
+run(nodeExe(), [path.join(desktopDir, 'scripts', 'make-icon.mjs')])
 
-// ---------- 5.5 WebView2 轻壳 ----------
+// ---------- 5. WebView2 轻壳 ----------
 //
 // 应用本身只是「本地 Node 服务 + 浏览器窗口」。壳用 WinForms + 系统 WebView2：
 // 壳本体不到 5 MB，浏览器内核由系统 Edge 提供，安装包整体可压到 100 MB 以内。
@@ -633,11 +769,8 @@ generateBrand(desktopDir, {
   marketPublicKeys: MARKET.publicKeys,
 })
 
-const stageShellDir = path.join(desktopDir, 'stage-shell')
-log('暂存安装目录 → stage-shell')
-rmrf(stageShellDir)
 compileShell(desktopDir, stageShellDir, webviewSdk, log, fail)
-stageShell(desktopDir, stageShellDir, stageServer, stageWeb, log, fail)
+stageShell(desktopDir, stageShellDir, log, fail)
 console.log(`  stage-shell 体积 ${dirSizeMB(stageShellDir).toFixed(1)} MB`)
 
 // ---------- 6. NSIS 出安装包 ----------
@@ -676,10 +809,18 @@ writeInstallerVars(desktopDir, {
   outFile: setupFile,
 })
 
-log('NSIS 出安装包')
-run(makensis, ['/INPUTCHARSET', 'UTF8', path.join(desktopDir, 'installer.nsi')], {
-  cwd: desktopDir,
-})
+// NSIS 压缩算法：bzip2 约 40s / 66MB（默认，出包快）；lzma 约 150s / 44MB（体积最小）。
+// 可用环境变量 PACK_COMPRESSOR=lzma 或 zlib 覆盖。
+const compressor = String(process.env.PACK_COMPRESSOR || 'bzip2').trim().toLowerCase()
+if (!['lzma', 'bzip2', 'zlib'].includes(compressor)) {
+  fail(`不支持的 PACK_COMPRESSOR=${process.env.PACK_COMPRESSOR}（可选 lzma / bzip2 / zlib）`)
+}
+log(`NSIS 出安装包（压缩算法 ${compressor}）`)
+run(
+  makensis,
+  ['/INPUTCHARSET', 'UTF8', `/DPACK_COMPRESSOR=${compressor}`, path.join(desktopDir, 'installer.nsi')],
+  { cwd: desktopDir },
+)
 
 // ---------- 7. 产物校验 ----------
 

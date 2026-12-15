@@ -22,10 +22,12 @@ export class HttpExceptionFilter implements ExceptionFilter {
     const request = ctx.getRequest<Request>()
 
     let status: number = HttpStatus.INTERNAL_SERVER_ERROR
-    let code: number = status
+    let code: number | string = status
     let message: string | string[] = '服务器内部错误'
     let errorMsg: string | null = null
     let extraData: unknown = null
+    let reasonCode: string | undefined
+    let detail: unknown
 
     if (exception instanceof HttpException) {
       status = exception.getStatus()
@@ -38,9 +40,14 @@ export class HttpExceptionFilter implements ExceptionFilter {
         errorMsg = typeof res.error === 'string' ? res.error : null
         // 业务错误码：内核/插件可以抛 { code: 42300, message, data }，
         // 此时 `code` 用业务码，HTTP 状态码保持不变（前端按 code 分支处理）。
+        // 也支持字符串业务码（如 PAYROLL_FUND_GUARD_BLOCKED），并透传 reasonCode / detail。
         if (typeof res.code === 'number' && Number.isFinite(res.code)) {
           code = res.code
+        } else if (typeof res.code === 'string' && res.code) {
+          code = res.code
         }
+        if (typeof res.reasonCode === 'string') reasonCode = res.reasonCode
+        if (res.detail !== undefined) detail = res.detail
         if (res.data !== undefined && res.data !== null) {
           extraData = res.data
         }
@@ -74,6 +81,8 @@ export class HttpExceptionFilter implements ExceptionFilter {
     response.status(status).json({
       code,
       message: normalizedMessage,
+      ...(reasonCode !== undefined ? { reasonCode } : {}),
+      ...(detail !== undefined ? { detail } : {}),
       data: extraData,
       errors: Array.isArray(message) ? message : undefined,
       error: errorMsg ?? undefined,

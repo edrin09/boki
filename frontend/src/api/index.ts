@@ -466,6 +466,22 @@ export const payrollApi = {
     downloadPost('/payrolls/pdf-package', data, `工资表原始凭证_${fileStamp()}.zip`),
   /** 批量打印：合并为单个 A5 横向 PDF 返回 Blob（ids 优先，否则按筛选条件） */
   printMergedPdf: (data?: Record<string, any>) => postBlob('/payrolls/pdf-merged', data),
+  /** 工资发放资金前置校验（预检） */
+  fundCheck: (id: string, data?: { bankAccountId?: string; payDate?: string }) =>
+    post<any>(`/payrolls/${id}/fund-check`, data ?? {}),
+  /** 工资单发放资金校验记录（倒序分页） */
+  fundLogs: (id: string, params?: { page?: number; pageSize?: number }) =>
+    get<any>(`/payrolls/${id}/fund-logs`, params),
+  /** 释放垫付资金占用（仅管理员，付款凭证已作废/红冲后） */
+  fundRelease: (id: string, data: { reason: string; evidenceVoucherId: string }) =>
+    post<any>(`/payrolls/${id}/fund-release`, data),
+  /** 查询发放资金校验规则配置 */
+  fundGuardConfig: () => get<any>('/payrolls/fund-guard/config'),
+  /** 修改发放资金校验规则配置（仅管理员，必填原因） */
+  saveFundGuardConfig: (data: Record<string, any>) =>
+    put<any>('/payrolls/fund-guard/config', data),
+  /** 垫付资金占用完整性巡检 */
+  fundGuardIntegrity: () => get<any>('/payrolls/fund-guard/integrity'),
 }
 
 export const booksApi = {
