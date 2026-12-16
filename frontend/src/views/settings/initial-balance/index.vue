@@ -294,7 +294,7 @@ async function onSubmit() {
   }
   saving.value = true
   try {
-    await initialBalanceApi.save({
+    const saved: any = await initialBalanceApi.save({
       fiscalYear: Number(form.fiscalYear),
       accountId: form.accountId,
       partnerId: form.partnerId || undefined,
@@ -305,7 +305,20 @@ async function onSubmit() {
       amount: form.amount,
       remark: form.remark || undefined,
     })
-    ok('保存成功')
+    // 单条保存后立刻回显账套借贷合计与差额，避免「逐条录完才发现不平」
+    if (saved?.balance) {
+      checkResult.value = saved.balance
+      const { debitTotal, creditTotal, difference, balanced } = saved.balance
+      if (balanced) {
+        ok(`保存成功，期初已平衡（借 ${formatAmount(debitTotal)} / 贷 ${formatAmount(creditTotal)}）`)
+      } else {
+        ElMessage.warning(
+          `保存成功，期初尚未平衡：借 ${formatAmount(debitTotal)} / 贷 ${formatAmount(creditTotal)}，差额 ${formatAmount(difference)}`,
+        )
+      }
+    } else {
+      ok('保存成功')
+    }
     dialogVisible.value = false
     fiscalYear.value = form.fiscalYear
     load()

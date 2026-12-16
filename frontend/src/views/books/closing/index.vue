@@ -12,7 +12,7 @@
         <el-button @click="onExport"><el-icon><Download /></el-icon>导出</el-button>
         <el-button
           v-if="data?.closed"
-          v-permission="'books:closing'"
+          v-permission="'books:reopen-period'"
           type="warning"
           :loading="busy"
           @click="onRollback"
@@ -177,7 +177,8 @@ async function load() {
   loading.value = true
   try {
     data.value = await closingApi.preview(period.value)
-    nextNo.value = data.value?.closed ? null : await voucherApi.nextNo(period.value, '记').catch(() => null)
+    // 结转凭证使用独立凭证字「转」，号段也从「转」字里取（CL-10）
+    nextNo.value = data.value?.closed ? null : await voucherApi.nextNo(period.value, '转').catch(() => null)
   } catch {
     data.value = null
   } finally {
@@ -221,18 +222,26 @@ async function onExecute() {
 }
 
 async function onRollback() {
+  let reason = ''
   try {
-    await ElMessageBox.confirm(
-      `确认取消 ${periodLabel(period.value)} 的结转？将删除本期结转凭证，损益类科目余额将恢复。`,
+    const result = await ElMessageBox.prompt(
+      `确认取消 ${periodLabel(period.value)} 的结转？将删除本期结转凭证，损益类科目余额将恢复。反结账属于破坏性操作，请填写原因。`,
       '取消结转',
-      { type: 'warning', confirmButtonText: '确认取消' },
+      {
+        type: 'warning',
+        confirmButtonText: '确认取消',
+        inputPlaceholder: '反结账原因（至少 2 个字）',
+        inputValidator: (value: string) =>
+          (value ?? '').trim().length >= 2 || '反结账原因至少 2 个字',
+      },
     )
+    reason = (result.value ?? '').trim()
   } catch {
     return
   }
   busy.value = true
   try {
-    await closingApi.rollback(period.value)
+    await closingApi.rollback(period.value, reason)
     ElMessage.success('已取消结转')
     await load()
   } catch {

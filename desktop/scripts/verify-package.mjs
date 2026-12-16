@@ -267,7 +267,6 @@ async function main() {
     APP_PORT: String(PORT),
     APP_PREFIX: 'api',
     DB_DATABASE: path.join(dataRoot, 'data', 'financial.db'),
-    DB_SYNCHRONIZE: 'true',
     UPLOAD_DIR: path.join(dataRoot, 'data', 'uploads'),
     WEB_DIST_DIR: path.join(resources, 'web'),
     JWT_SECRET: 'verify-only-secret-not-for-production',

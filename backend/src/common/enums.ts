@@ -211,6 +211,34 @@ export enum VoucherSource {
   CLOSING = 'closing',
 }
 
+/** 会计期间状态 */
+export enum PeriodStatus {
+  /** 未结账 */
+  OPEN = 'open',
+  /** 结账中 */
+  CLOSING = 'closing',
+  /** 已结账 */
+  CLOSED = 'closed',
+  /** 已锁定（不可反结账） */
+  LOCKED = 'locked',
+}
+
+/** 受控科目角色：由系统自动记账，禁止手工录入 */
+export enum AccountControlRole {
+  /** 本年利润 */
+  PROFIT_YEAR = 'profit_year',
+  /** 未分配利润 */
+  UNDISTRIBUTED_PROFIT = 'undistributed_profit',
+}
+
+/** 期初余额来源 */
+export enum InitialBalanceSource {
+  /** 手工录入 */
+  MANUAL = 'manual',
+  /** 上年度年末自动结转 */
+  CARRIED_FORWARD = 'carried_forward',
+}
+
 /** 系统参数键 */
 export const SYS_CONFIG_KEYS = {
   FISCAL_START_DATE: 'fiscal_start_date', // 账期起始日期

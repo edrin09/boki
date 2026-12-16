@@ -2,7 +2,6 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { TypeOrmModuleOptions } from '@nestjs/typeorm'
 import { entities as coreEntities } from '../entities'
-import { syncRequiredMarker } from '../plugins/plugin.paths'
 import { getBootKeyHex } from '../vault/keystore'
 
 /**
@@ -19,24 +18,24 @@ export function resolveDatabasePath(): string {
 }
 
 /**
- * 是否需要执行 schema 同步。
+ * 是否需要执行 schema 同步（**仅空库为 true**）。
  *
- * - 全新数据库：必须建表
- * - 安装插件后：`.sync-required` 标记存在，建表后由 main.ts 清理
- * - 其他情况：默认关闭，避免每次启动都扫描/改表
- * - `DB_SYNCHRONIZE=true|false` 可显式覆盖
+ * 存量库的表结构变更一律走 `backend/src/db/migrations/` 的有序迁移脚本
+ * （见 `runDatabaseMigrations`），绝不靠 TypeORM synchronize 去 diff 已有表——
+ * SQLite 的加列/改列/补外键都会重建整表，一旦中断就是数据丢失。
+ *
+ * - 库文件不存在 / 大小为 0：全新库，交给 synchronize 一次性建表
+ * - 其他情况：一律 false
+ * - `DB_SYNCHRONIZE=true` 仍可显式打开（**仅供本地排障**，生产禁用）
  */
 export function shouldSynchronize(database: string): boolean {
-  const flag = (process.env.DB_SYNCHRONIZE || '').toLowerCase()
-  if (flag === 'true') return true
-  if (flag === 'false') return false
+  if ((process.env.DB_SYNCHRONIZE || '').toLowerCase() === 'true') return true
   if (!fs.existsSync(database)) return true
   try {
-    if (fs.statSync(database).size === 0) return true
+    return fs.statSync(database).size === 0
   } catch {
-    // ignore
+    return true
   }
-  return fs.existsSync(syncRequiredMarker())
 }
 
 /**

@@ -11,13 +11,34 @@
         <el-tag v-if="data" :type="data.balanced ? 'success' : 'danger'" size="default">
           <el-icon v-if="data.balanced"><CircleCheckFilled /></el-icon>
           <el-icon v-else><CircleCloseFilled /></el-icon>
-          {{ data.balanced ? '借贷平衡' : `不平衡，差额 ${formatAmount(data.difference)}` }}
+          {{ balanceText }}
         </el-tag>
         <el-button @click="onExport"><el-icon><Download /></el-icon>导出</el-button>
       </div>
 
+      <el-alert v-if="data && !data.balanced" type="warning" :closable="false" show-icon class="check-alert">
+        <template #title>
+          <span v-if="!data.checks?.debitCredit?.pass">
+            借贷不平：借方 {{ formatAmount(data.checks.debitCredit.debitTotal) }} / 贷方
+            {{ formatAmount(data.checks.debitCredit.creditTotal) }}，差额
+            {{ formatAmount(data.checks.debitCredit.difference) }}
+          </span>
+          <span v-else-if="!data.checks?.equation?.pass">
+            会计恒等式不平：资产 {{ formatAmount(data.checks.equation.assets) }} + 成本
+            {{ formatAmount(data.checks.equation.cost ?? 0) }} − 负债
+            {{ formatAmount(data.checks.equation.liabilities) }} − 权益
+            {{ formatAmount(data.checks.equation.equity) }} − 损益
+            {{ formatAmount(data.checks.equation.profit) }} = 差额
+            {{ formatAmount(data.checks.equation.difference) }}
+          </span>
+          <span v-else>
+            方向异常科目 {{ data.checks?.direction?.abnormalRows?.length ?? 0 }} 个：余额出现在科目的反方向
+          </span>
+        </template>
+      </el-alert>
+
       <el-table v-loading="loading" :data="data?.rows ?? []" show-summary :summary-method="summaryMethod"
-        empty-text="暂无发生额数据">
+        :row-class-name="rowClassName" empty-text="暂无发生额数据">
         <el-table-column prop="code" label="科目编码" width="120" />
         <el-table-column prop="name" label="科目名称" min-width="200" />
         <el-table-column label="类别" width="110">
@@ -63,7 +84,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Search, Download, CircleCheckFilled, CircleCloseFilled } from '@element-plus/icons-vue'
 import { booksApi } from '@/api'
@@ -76,6 +97,19 @@ const endPeriod = ref<number>(currentPeriod())
 const includeUnapproved = ref(false)
 const loading = ref(false)
 const data = ref<any>(null)
+
+const balanceText = computed(() => {
+  if (!data.value) return ''
+  if (data.value.balanced) return '三项校验全部通过'
+  const checks = data.value.checks ?? {}
+  if (!checks.debitCredit?.pass) return `借贷不平，差额 ${formatAmount(checks.debitCredit?.difference ?? 0)}`
+  if (!checks.equation?.pass) return `会计恒等式不平，差额 ${formatAmount(checks.equation?.difference ?? 0)}`
+  return `${checks.direction?.abnormalRows?.length ?? 0} 个科目方向异常`
+})
+
+function rowClassName({ row }: any) {
+  return row.abnormal ? 'row--abnormal' : ''
+}
 
 async function load() {
   loading.value = true
@@ -144,5 +178,13 @@ onMounted(load)
 .sep {
   color: var(--app-text-secondary);
   margin: 0 4px;
+}
+
+.check-alert {
+  margin-bottom: 8px;
+}
+
+:deep(.row--abnormal) {
+  background: var(--el-color-danger-light-9);
 }
 </style>

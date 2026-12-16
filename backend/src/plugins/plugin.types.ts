@@ -28,6 +28,8 @@ export interface PluginManifest {
     menu?: PluginMenuContribution[]
     slots?: PluginSlotContribution[]
     settings?: Array<Record<string, any>>
+    /** 插件自带迁移脚本入口（相对插件目录，默认 migrations/index.js） */
+    migrations?: string
   }
   integrity?: string
   signature?: string
@@ -90,7 +92,16 @@ export interface PluginRuntime {
   plugins: LoadedPlugin[]
   modules: any[]
   entities: any[]
+  /** 已安装插件（含停用）自带的迁移来源，供启动期迁移执行器按 pluginId+version 记录 */
+  pluginMigrations: PluginMigrationSource[]
   errors: Array<{ id: string; message: string }>
+}
+
+/** 插件迁移来源：目录 + 版本，执行器据此拼 `pluginId@version` 写入 sys_schema_version */
+export interface PluginMigrationSource {
+  pluginId: string
+  pluginVersion: string
+  dir: string
 }
 
 export interface InstalledPluginInfo {

@@ -1,4 +1,4 @@
-import { IsInt, IsOptional, IsString, Matches } from 'class-validator'
+import { IsInt, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator'
 import { Type } from 'class-transformer'
 
 /** 期末结转查询参数 */
@@ -25,4 +25,21 @@ export class ClosingExecuteDto {
   @IsOptional()
   @IsString()
   remark?: string
+}
+
+/**
+ * 反结账（取消期末结转）参数。
+ * 反结账会删掉已审核的结转凭证、把损益余额退回损益类科目，
+ * 属于对已封账期间的破坏性操作，必须留下原因（CL-11）。
+ */
+export class ClosingRollbackDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: '会计期间不合法' })
+  period?: number
+
+  @IsString({ message: '反结账必须填写原因' })
+  @MinLength(2, { message: '反结账原因至少 2 个字' })
+  @MaxLength(200, { message: '反结账原因最多 200 个字' })
+  reason: string
 }

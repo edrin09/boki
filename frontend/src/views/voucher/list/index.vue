@@ -8,6 +8,10 @@
           <el-option label="已审核" value="approved" />
           <el-option label="已作废" value="cancelled" />
         </el-select>
+        <!-- 凭证字筛选：期末结转凭证用「转」字独立号段，可按凭证字单独查看 -->
+        <el-select v-model="query.word" placeholder="凭证字" clearable style="width: 110px" @change="search">
+          <el-option v-for="w in VOUCHER_WORDS" :key="w.value" :label="w.label" :value="w.value" />
+        </el-select>
         <el-input
           v-model="query.keyword"
           placeholder="搜索摘要 / 科目 / 备注"
@@ -588,7 +592,7 @@ import { recordFileUrl } from '@/api/voice'
 import service from '@/api/http'
 import { confirmDelete, ok, usePagedList } from '@/composables/useList'
 import { exportExcel } from '@/utils/export'
-import { currentPeriod, formatAmount, formatDate, voucherStatusMeta } from '@/utils/format'
+import { currentPeriod, formatAmount, formatDate, voucherStatusMeta, VOUCHER_WORDS } from '@/utils/format'
 import { useUserStore } from '@/stores/user'
 import AppPagination from '@/components/common/AppPagination.vue'
 import PeriodPicker from '@/components/common/PeriodPicker.vue'
@@ -617,6 +621,12 @@ function queryStatus(): string {
   return ['draft', 'approved', 'cancelled'].includes(raw) ? raw : ''
 }
 
+/** 凭证字筛选：只接受系统内置凭证字，避免脏参数打到后端 */
+function queryWord(): string {
+  const raw = String(route.query.word ?? '')
+  return VOUCHER_WORDS.some((w) => w.value === raw) ? raw : ''
+}
+
 const period = ref<number>(queryPeriod() ?? currentPeriod())
 
 const { list, total, loading, query, load, search, handleSize, reset } = usePagedList({
@@ -627,6 +637,7 @@ const { list, total, loading, query, load, search, handleSize, reset } = usePage
     page: 1,
     pageSize: 20,
     status: queryStatus(),
+    word: queryWord(),
     keyword: String(route.query.keyword ?? ''),
   },
 })
@@ -637,6 +648,7 @@ function pad(n: number): string {
 
 function onReset() {
   query.value.status = ''
+  query.value.word = ''
   query.value.keyword = ''
   reset()
 }
@@ -656,6 +668,7 @@ watch(
       return
     }
     query.value.status = queryStatus()
+    query.value.word = queryWord()
     query.value.page = 1
     load()
   },

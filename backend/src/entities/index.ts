@@ -10,6 +10,7 @@ export * from './bank-account.entity'
 export * from './department.entity'
 export * from './project.entity'
 export * from './initial-balance.entity'
+export * from './period.entity'
 export * from './voucher.entity'
 export * from './voucher-entry.entity'
 export * from './business.entity'
@@ -32,6 +33,7 @@ import { BankAccount } from './bank-account.entity'
 import { Department } from './department.entity'
 import { Project } from './project.entity'
 import { InitialBalance } from './initial-balance.entity'
+import { Period } from './period.entity'
 import { Voucher } from './voucher.entity'
 import { VoucherEntry } from './voucher-entry.entity'
 import { CashFlow, WriteOff, IncomeExpense, BankStmtRow } from './business.entity'
@@ -64,6 +66,7 @@ export const entities = [
   Department,
   Project,
   InitialBalance,
+  Period,
   Voucher,
   VoucherEntry,
   CashFlow,

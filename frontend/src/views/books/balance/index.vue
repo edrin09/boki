@@ -84,15 +84,22 @@ async function load() {
   }
 }
 
+/** 合计行：与后端 totals 六键对齐（openingDebit/openingCredit/periodDebit/periodCredit/closingDebit/closingCredit） */
 function summaryMethod({ columns }: any) {
+  const num = (key: string) => Number(totals.value?.[key] ?? 0)
+  const sided = (debit: number, credit: number) => {
+    const net = debit - credit
+    if (!net) return ''
+    return `${net > 0 ? '借' : '贷'} ${formatAmount(Math.abs(net))}`
+  }
   return columns.map((_col: any, index: number) => {
     if (index === 0) return '合计'
-    if (index === 1) return ''
-    if (index === 2) return ''
-    const key = ['openingBalance', 'periodDebit', 'periodCredit', 'closingBalance'][index - 3]
-    if (!key) return ''
-    const value = Number(totals.value?.[key] ?? 0)
-    return value ? formatAmount(value) : ''
+    if (index === 1 || index === 2) return ''
+    if (index === 3) return sided(num('openingDebit'), num('openingCredit'))
+    if (index === 4) return num('periodDebit') ? formatAmount(num('periodDebit')) : ''
+    if (index === 5) return num('periodCredit') ? formatAmount(num('periodCredit')) : ''
+    if (index === 6) return sided(num('closingDebit'), num('closingCredit'))
+    return ''
   })
 }
 

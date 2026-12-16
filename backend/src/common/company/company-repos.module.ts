@@ -6,6 +6,7 @@ import { Partner } from '../../entities/partner.entity'
 import { Department } from '../../entities/department.entity'
 import { Project } from '../../entities/project.entity'
 import { InitialBalance } from '../../entities/initial-balance.entity'
+import { Period } from '../../entities/period.entity'
 import { Voucher } from '../../entities/voucher.entity'
 import { VoucherEntry } from '../../entities/voucher-entry.entity'
 import { CashFlow } from '../../entities/business.entity'
@@ -32,6 +33,7 @@ export const COMPANY_SCOPED_ENTITIES = [
   Department,
   Project,
   InitialBalance,
+  Period,
   Voucher,
   VoucherEntry,
   CashFlow,

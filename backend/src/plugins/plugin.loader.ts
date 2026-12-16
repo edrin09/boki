@@ -11,6 +11,7 @@ import { readState } from './plugin.state'
 import type {
   LoadedPlugin,
   PluginManifest,
+  PluginMigrationSource,
   PluginRuntime,
   PluginServerEntry,
 } from './plugin.types'
@@ -186,14 +187,27 @@ export function loadPluginRuntime(): PluginRuntime {
 
   const plugins = sortByDependencies(enabled)
   const entities: any[] = []
+  const pluginMigrations: PluginMigrationSource[] = []
   for (const plugin of loadedEntries.values()) {
     if (Array.isArray(plugin.entry.entities)) entities.push(...plugin.entry.entities)
+    // 迁移来源按「所有已安装插件（含停用）」收集：停用插件的表结构必须保留，
+    // 重新启用时迁移脚本才能对上版本号，不会重跑或漏跑。
+    const relative = plugin.manifest.contributes?.migrations || 'migrations/index.js'
+    const migrationsDir = path.dirname(path.join(plugin.dir, relative))
+    if (fs.existsSync(path.join(plugin.dir, relative))) {
+      pluginMigrations.push({
+        pluginId: plugin.manifest.id,
+        pluginVersion: plugin.manifest.version,
+        dir: migrationsDir,
+      })
+    }
   }
 
   return {
     plugins,
     modules: plugins.map((p) => p.entry.module).filter(Boolean),
     entities,
+    pluginMigrations,
     errors,
   }
 }

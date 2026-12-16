@@ -1,6 +1,6 @@
 import { Column, Entity, Index } from 'typeorm'
 import { BaseEntity } from './base.entity'
-import { AccountCategory, AuxiliaryType, BalanceDirection } from '../common/enums'
+import { AccountCategory, AccountControlRole, AuxiliaryType, BalanceDirection } from '../common/enums'
 
 /**
  * 会计科目（多级科目树）
@@ -44,6 +44,24 @@ export class Account extends BaseEntity {
 
   @Column({ name: 'is_bank', type: 'boolean', default: false, comment: '是否银行科目' })
   isBank: boolean
+
+  @Column({ name: 'is_controlled', type: 'boolean', default: false, comment: '是否受控科目（系统专用，禁止手工记账）' })
+  isControlled: boolean
+
+  @Column({
+    name: 'control_role',
+    type: 'varchar',
+    length: 30,
+    nullable: true,
+    comment: '受控角色：profit_year 本年利润 / undistributed_profit 未分配利润',
+  })
+  controlRole: AccountControlRole | null
+
+  @Column({ name: 'enabled_date', type: 'date', nullable: true, comment: '启用日期' })
+  enabledDate: string | null
+
+  @Column({ name: 'is_system', type: 'boolean', default: false, comment: '系统预置科目：可停用不可删除' })
+  isSystem: boolean
 
   @Column({ type: 'int', default: 1, comment: '状态：1 启用 0 禁用' })
   status: number

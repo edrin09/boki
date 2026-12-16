@@ -10,6 +10,7 @@ import { Employee } from '../../entities/hr.entity'
 import { InitialBalance } from '../../entities/initial-balance.entity'
 import { VouchersModule } from '../vouchers/vouchers.module'
 import { InitialBalanceModule } from '../initial-balance/initial-balance.module'
+import { PeriodModule } from '../period/period.module'
 import { ClosingService } from './closing.service'
 import { ClosingController } from './closing.controller'
 
@@ -33,6 +34,7 @@ import { ClosingController } from './closing.controller'
     ]),
     VouchersModule,
     InitialBalanceModule,
+    PeriodModule,
   ],
   controllers: [ClosingController],
   providers: [ClosingService],

@@ -1,6 +1,6 @@
 import { Column, Entity, Index } from 'typeorm'
 import { BaseEntity } from './base.entity'
-import { BalanceDirection } from '../common/enums'
+import { BalanceDirection, InitialBalanceSource } from '../common/enums'
 import { decimalTransformer } from '../common/transformers/decimal.transformer'
 
 /**
@@ -46,6 +46,73 @@ export class InitialBalance extends BaseEntity {
 
   @Column({ type: 'decimal', precision: 18, scale: 2, default: 0, transformer: decimalTransformer })
   amount: number
+
+  /** 本年年初余额（借方），年中建账时与 amount 不同 */
+  @Column({
+    name: 'year_begin_debit',
+    type: 'decimal',
+    precision: 18,
+    scale: 2,
+    default: 0,
+    transformer: decimalTransformer,
+    comment: '本年年初借方余额',
+  })
+  yearBeginDebit: number
+
+  /** 本年年初余额（贷方） */
+  @Column({
+    name: 'year_begin_credit',
+    type: 'decimal',
+    precision: 18,
+    scale: 2,
+    default: 0,
+    transformer: decimalTransformer,
+    comment: '本年年初贷方余额',
+  })
+  yearBeginCredit: number
+
+  /** 本年年初至启用期初的累计借方发生额 */
+  @Column({
+    name: 'ytd_debit',
+    type: 'decimal',
+    precision: 18,
+    scale: 2,
+    default: 0,
+    transformer: decimalTransformer,
+    comment: '本年累计借方发生额',
+  })
+  ytdDebit: number
+
+  /** 本年年初至启用期初的累计贷方发生额 */
+  @Column({
+    name: 'ytd_credit',
+    type: 'decimal',
+    precision: 18,
+    scale: 2,
+    default: 0,
+    transformer: decimalTransformer,
+    comment: '本年累计贷方发生额',
+  })
+  ytdCredit: number
+
+  /** 期初来源：manual 手工录入 / carried_forward 上年度结转生成 */
+  @Column({
+    name: 'source_type',
+    length: 20,
+    default: InitialBalanceSource.MANUAL,
+    comment: '期初来源：manual/carried_forward',
+  })
+  sourceType: InitialBalanceSource
+
+  /** 由哪一年结转而来（sourceType=carried_forward 时有效） */
+  @Column({ name: 'carried_from_year', type: 'int', nullable: true, comment: '结转来源年度' })
+  carriedFromYear: number | null
+
+  @Column({ name: 'generated_at', type: 'datetime', nullable: true, comment: '系统生成时间' })
+  generatedAt: Date | null
+
+  @Column({ name: 'generated_by', type: 'varchar', length: 36, nullable: true, comment: '系统生成人ID' })
+  generatedBy: string | null
 
   @Column({ length: 200, nullable: true })
   remark: string | null

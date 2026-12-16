@@ -1,7 +1,7 @@
 import { Body, Controller, Get, Post, Query, Req } from '@nestjs/common'
 import type { Request } from 'express'
 import { ClosingService } from './closing.service'
-import { ClosingExecuteDto, ClosingQueryDto } from './dto/closing.dto'
+import { ClosingExecuteDto, ClosingQueryDto, ClosingRollbackDto } from './dto/closing.dto'
 import { RequirePermissions } from '../../common/decorators/permissions.decorator'
 import { Operation } from '../../common/decorators/operation.decorator'
 import { getCurrentUser } from '../../common/utils/request.util'
@@ -29,9 +29,11 @@ export class ClosingController {
 
   /** 取消结转：删除本期结转凭证 */
   @Post('rollback')
-  @RequirePermissions('books:closing')
+  // 反结账会删除已审核凭证、把损益余额退回损益类科目，只有主管（books:reopen-period）能做
+  @RequirePermissions('books:reopen-period')
   @Operation('取消期末结转')
-  rollback(@Body() dto: ClosingQueryDto) {
-    return this.closingService.rollback(dto)
+  rollback(@Body() dto: ClosingRollbackDto, @Req() req: Request) {
+    const user = getCurrentUser(req)
+    return this.closingService.rollback(dto, { id: user.sub, nickname: user.nickname })
   }
 }

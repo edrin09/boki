@@ -143,6 +143,7 @@
             <el-checkbox value="partner">往来单位</el-checkbox>
             <el-checkbox value="department">部门</el-checkbox>
             <el-checkbox value="project">项目</el-checkbox>
+            <el-checkbox value="employee">员工</el-checkbox>
           </el-checkbox-group>
           <div class="form-tip">勾选后，录入该科目分录时必须指定对应的辅助核算对象</div>
         </el-form-item>
@@ -251,6 +252,7 @@ const AUX_LABELS: Record<string, string> = {
   partner: '往来单位',
   department: '部门',
   project: '项目',
+  employee: '员工',
 }
 
 function auxLabels(list: string[] | null): string[] {

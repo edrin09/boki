@@ -172,7 +172,6 @@ namespace BokiShell
             psi.EnvironmentVariables["NODE_PATH"] = nodeModules;
             psi.EnvironmentVariables["VAULT_FILE"] = AppPaths.VaultFile;
             psi.EnvironmentVariables["VAULT_KEY_FILE"] = AppPaths.VaultKeyFile;
-            psi.EnvironmentVariables["DB_SYNCHRONIZE"] = "true";
             psi.EnvironmentVariables["DB_LOGGING"] = "false";
             psi.EnvironmentVariables["UPLOAD_DIR"] = AppPaths.Uploads;
             psi.EnvironmentVariables["WEB_DIST_DIR"] = webDir;

@@ -3,7 +3,8 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common'
-import { DataSource, EntityManager, In } from 'typeorm'
+import { DataSource, EntityManager, In, Repository } from 'typeorm'
+import { InjectRepository } from '@nestjs/typeorm'
 import { Voucher } from '../../entities/voucher.entity'
 import { VoucherEntry } from '../../entities/voucher-entry.entity'
 import { Receipt } from '../../entities/receipt.entity'
@@ -20,6 +21,7 @@ import {
 } from '../../entities/hr.entity'
 import { CashFlow } from '../../entities/business.entity'
 import { BankAccount } from '../../entities/bank-account.entity'
+import { SysConfig } from '../../entities/sys-config.entity'
 import { ReceiptStatus, CashBankBizType, VoucherSource, VoucherStatus } from '../../common/enums'
 import { toCents, fromCents } from '../../common/utils/money.util'
 import { composeCashSummary, isGenericSummary } from '../../common/utils/cash-summary.util'
@@ -31,6 +33,7 @@ import { requireCompanyId } from '../../common/company/company-context'
 import type { PageResult, PaginationQueryDto } from '../../common/dto/pagination.dto'
 import type { SaveVoucherDto, VoucherEntryDto } from './dto/voucher.dto'
 import { runVoucherGuards } from './voucher-guard.registry'
+import { PeriodService } from '../period/period.service'
 
 interface NormalizedEntry {
   summary: string
@@ -62,11 +65,14 @@ export class VouchersService {
     @InjectCompanyRepo(Receipt) private readonly receiptRepo: CompanyScopedRepository<Receipt>,
     @InjectCompanyRepo(CashFlow) private readonly cashFlowRepo: CompanyScopedRepository<CashFlow>,
     @InjectCompanyRepo(BankAccount) private readonly bankAccountRepo: CompanyScopedRepository<BankAccount>,
+    // sys_config 是全局参数表（无 company_id），不走公司隔离仓储
+    @InjectRepository(SysConfig) private readonly configRepo: Repository<SysConfig>,
     @InjectCompanyRepo(Loan) private readonly loanRepo: CompanyScopedRepository<Loan>,
     @InjectCompanyRepo(ExpenseClaim) private readonly claimRepo: CompanyScopedRepository<ExpenseClaim>,
     @InjectCompanyRepo(Payroll) private readonly payrollRepo: CompanyScopedRepository<Payroll>,
     @InjectCompanyRepo(PayrollItem) private readonly payrollItemRepo: CompanyScopedRepository<PayrollItem>,
     private readonly dataSource: DataSource,
+    private readonly periodService: PeriodService,
   ) {}
 
   // ==================== 查询 ====================
@@ -704,6 +710,9 @@ export class VouchersService {
     await runVoucherGuards(voucher, 'remove')
     await this.entryRepo.delete({ voucherId: id })
     await this.voucherRepo.delete({ id } as any)
+    // 联动清理由本凭证派生的「现金银行」单据（create 时 syncCashFlowIfBank 写入）。
+    // 不清理会留下指向已删凭证的孤儿流水，科目引用校验也会因此永远删不掉科目。
+    await this.cashFlowRepo.delete({ voucherId: id } as any)
     // 联动释放引用该凭证的票据：清关联、状态回退，票据可重新归类入账
     // （否则票据记录带着旧 sha256 悬空，重新上传同一文件会被查重拦截，票据列表里也删不掉）
     await this.releaseReceiptsByVoucher(id)
@@ -825,16 +834,13 @@ export class VouchersService {
 
   // ==================== 内部方法 ====================
 
-  /** 已结转期间禁止直接改动凭证；结转凭证自身的取消/删除由结账模块显式放行 */
+  /**
+   * 期间闸门：以 fin_period 的结账状态为准（与是否已做期末结转彻底解耦）。
+   *
+   * 已结账/已锁定期间拒绝一切凭证写入；结转凭证自身的取消/删除由结账模块显式放行。
+   */
   private async assertPeriodOpen(period: number, allowClosing = false): Promise<void> {
-    const closing = await this.voucherRepo.findOne({
-      where: { sourceType: VoucherSource.CLOSING, sourceId: String(period) },
-    })
-    if (!closing || closing.status === VoucherStatus.CANCELLED) return
-    if (allowClosing) return
-    throw new BadRequestException(
-      `${period} 期间已结转，不能再新增、修改、删除、作废或反审核该期间凭证；如需调整请先取消结转`,
-    )
+    await this.periodService.assertPeriodOpen(period, { allowClosing })
   }
 
   private async nextVoucherNoInTx(
@@ -892,6 +898,12 @@ export class VouchersService {
     const projectSet = new Set(projects.map((p) => p.id))
     const employeeMap = new Map(employees.map((e) => [e.id, e.name]))
 
+    // 现金 / 银行科目必须挂资金账户：否则资金台账与银行对账都取不到这笔流水
+    const fundAccountCodes = new Set(
+      (await this.bankAccountRepo.find()).map((b) => b.accountCode).filter(Boolean) as string[],
+    )
+    const maxAmountCents = await this.resolveMaxEntryAmountCents()
+
     const entries: NormalizedEntry[] = []
     let debit = 0
     let credit = 0
@@ -914,6 +926,29 @@ export class VouchersService {
       }
       if (d === 0 && c === 0) {
         throw new BadRequestException(`第 ${rowNo} 行：请填写借方或贷方金额`)
+      }
+
+      // 摘要必填：财务凭证的摘要承担「业务事由」的记录职责，缺失后无法审计追溯
+      const summary = (e.summary ?? '').trim()
+      if (!summary) {
+        throw new BadRequestException(`第 ${rowNo} 行：摘要不能为空`)
+      }
+
+      // 金额上限：账套可通过 sys_config 的 voucher.entryMaxAmount 配置，防止漏小数点等录入事故
+      if (maxAmountCents > 0) {
+        const amount = Math.max(d, c)
+        if (amount > maxAmountCents) {
+          throw new BadRequestException(
+            `第 ${rowNo} 行：单条分录金额 ${fromCents(amount).toFixed(2)} 超过账套上限 ${fromCents(maxAmountCents).toFixed(2)}`,
+          )
+        }
+      }
+
+      // 现金 / 银行科目必须挂资金账户（fin_bank_account.account_code）
+      if ((account.isBank || account.isCash) && !fundAccountCodes.has(account.code)) {
+        throw new BadRequestException(
+          `第 ${rowNo} 行：科目「${account.fullName}」是${account.isBank ? '银行' : '现金'}科目，请先在资金账户中绑定该科目`,
+        )
       }
 
       const types: string[] = (account.auxiliaryTypes ?? []) as unknown as string[]
@@ -945,7 +980,7 @@ export class VouchersService {
       debit += d
       credit += c
       entries.push({
-        summary: (e.summary ?? '').trim(),
+        summary,
         accountId: account.id,
         accountCode: account.code,
         accountName: account.name,
@@ -978,6 +1013,20 @@ export class VouchersService {
     }
 
     return entries
+  }
+
+  /**
+   * 账套可配的单条分录金额上限（分）；未配置或配置非法时返回 0 表示不限制。
+   *
+   * 配置项：sys_config.key = 'voucher.entryMaxAmount'，value 为「元」。
+   * 默认不设上限，避免影响既有账套；需要防录入事故的账套自行配置。
+   */
+  private async resolveMaxEntryAmountCents(): Promise<number> {
+    const row = await this.configRepo.findOne({ where: { key: 'voucher.entryMaxAmount' } })
+    if (!row?.value) return 0
+    const value = Number(row.value)
+    if (!Number.isFinite(value) || value <= 0) return 0
+    return toCents(value)
   }
 
   /** 汇总分录金额（分级比较，避免浮点误差） */

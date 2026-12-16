@@ -24,6 +24,7 @@ import {
 } from './sdk/vault'
 import { deriveSubKey, INFO_DB, makeVerifier } from './sdk/vault-kdf'
 import { resolveDatabasePath } from './config/database.config'
+import { runDatabaseMigrations } from './db/migrations'
 import { setMasterKey } from './vault/keystore'
 import { startVaultConvertShell } from './vault/vault-bootstrap'
 import { ensureVaultKeyFile, readVaultKeyFile, vaultKeyFilePath } from './vault/key-file'
@@ -59,6 +60,26 @@ async function bootstrap(): Promise<void> {
   // ============ Vault 三态判定（§5.1） ============
   const vaultMeta = readVaultMeta()
   await prepareVault(vaultMeta, port, prefix, logger)
+
+  // ============ 表结构迁移（PL-03） ============
+  // 必须跑在 TypeORM 建连之前：存量库的结构变更只能由有序迁移脚本 + 版本表完成，
+  // synchronize 仅对空库为 true。迁移前自动 VACUUM INTO 备份，失败回滚并保留备份。
+  try {
+    const migration = await runDatabaseMigrations({
+      logger,
+      pluginSources: runtime.pluginMigrations,
+      pluginEntities: runtime.entities,
+    })
+    if (migration.applied.length) {
+      logger.log(`已执行迁移 ${migration.applied.length} 个：${migration.applied.join(', ')}`)
+    }
+    if (migration.backupPath) {
+      logger.log(`迁移前备份：${migration.backupPath}`)
+    }
+  } catch (error: any) {
+    logger.error(`表结构迁移失败：${error?.message || error}`)
+    throw error
+  }
 
   const app = await NestFactory.create<NestExpressApplication>(
     AppModule.register(runtime.modules, runtime.entities),
@@ -297,8 +318,8 @@ async function prepareVault(
   if (!fs.existsSync(dbPath)) {
     logger.log('未找到数据库文件，正在创建并加密新库…')
     createEmptyDatabase(dbPath)
-    // 空库还没有业务表，必须让 TypeORM 建表
-    process.env.DB_SYNCHRONIZE = 'true'
+    // 空库的业务表由启动期迁移执行器统一补齐（runDatabaseMigrations → reconcileEntitySchema），
+    // 不再打开 TypeORM synchronize —— 存量库与空库走同一条建表路径。
   } else {
     logger.warn('检测到明文数据库，正在用密钥文件强制加密…')
   }

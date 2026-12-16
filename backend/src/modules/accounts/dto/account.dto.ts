@@ -41,8 +41,8 @@ export class CreateAccountDto {
 
   @IsOptional()
   @IsArray()
-  @ArrayMaxSize(3)
-  @IsIn(['partner', 'department', 'project'], { each: true })
+  @ArrayMaxSize(4)
+  @IsIn(['partner', 'department', 'project', 'employee'], { each: true })
   auxiliaryTypes?: string[]
 
   @IsOptional()
@@ -79,8 +79,8 @@ export class UpdateAccountDto {
 
   @IsOptional()
   @IsArray()
-  @ArrayMaxSize(3)
-  @IsIn(['partner', 'department', 'project'], { each: true })
+  @ArrayMaxSize(4)
+  @IsIn(['partner', 'department', 'project', 'employee'], { each: true })
   auxiliaryTypes?: string[]
 
   @IsOptional()

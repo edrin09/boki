@@ -304,7 +304,8 @@ export const closingApi = {
   execute: (data: { period: number; voucherDate?: string; remark?: string }) =>
     post<any>('/closing/execute', data),
   /** 取消结转（删除本期结转凭证） */
-  rollback: (period: number) => post<{ message: string }>('/closing/rollback', { period }),
+  rollback: (period: number, reason: string) =>
+    post<{ message: string; reason: string }>('/closing/rollback', { period, reason }),
 }
 
 // ============ 现金银行 / 往来 / 其他收支 ============

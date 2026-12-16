@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
-import { In } from 'typeorm'
+import { DataSource, EntityManager, In } from 'typeorm'
 import { Account } from '../../entities/account.entity'
 import { Voucher } from '../../entities/voucher.entity'
 import { VoucherEntry } from '../../entities/voucher-entry.entity'
@@ -19,11 +19,14 @@ import { fromCents, toCents } from '../../common/utils/money.util'
 import { currentPeriod, periodEndDate, toPeriod } from '../../common/utils/date.util'
 import { CompanyScopedRepository } from '../../common/company/company.repository'
 import { InjectCompanyRepo } from '../../common/company/company-repo.decorator'
+import { requireCompanyId } from '../../common/company/company-context'
 import { VouchersService } from '../vouchers/vouchers.service'
 import { InitialBalanceService } from '../initial-balance/initial-balance.service'
+import { PeriodService } from '../period/period.service'
+import { SystemService } from '../system/system.service'
 import type { Operator } from '../../common/types/operator'
 import type { VoucherEntryDto } from '../vouchers/dto/voucher.dto'
-import type { ClosingExecuteDto, ClosingQueryDto } from './dto/closing.dto'
+import type { ClosingExecuteDto, ClosingQueryDto, ClosingRollbackDto } from './dto/closing.dto'
 
 /** 本年利润科目编码（未分配前挂在 3102） */
 const PROFIT_ACCOUNT_CODE = '3102'
@@ -123,6 +126,9 @@ export class ClosingService {
     private readonly initialBalanceRepo: CompanyScopedRepository<InitialBalance>,
     private readonly vouchersService: VouchersService,
     private readonly initialBalanceService: InitialBalanceService,
+    private readonly periodService: PeriodService,
+    private readonly dataSource: DataSource,
+    private readonly systemService: SystemService,
   ) {}
 
   /** 结转预览（不落库） */
@@ -196,6 +202,17 @@ export class ClosingService {
       throw new BadRequestException(`本期还有 ${draftCount} 张未审核凭证，请先审核后再结转损益`)
     }
 
+    // 强制按月顺序结转：以前期间若还有未结转的损益余额，必须先结转以前期间
+    const profitAccountIds = (
+      await this.accountRepo.find({ where: { category: AccountCategory.PROFIT } })
+    ).map((a) => a.id)
+    const unclosed = await this.findUnclosedProfitPeriods(period, profitAccountIds)
+    if (unclosed.length) {
+      throw new BadRequestException(
+        `跳月结转被拒：${unclosed.join('、')} 仍有未结转的损益余额，请先按期顺序结转`,
+      )
+    }
+
     const built = await this.build(period)
     if (!built.entries.length) {
       throw new BadRequestException('本期没有需要结转的损益发生额')
@@ -218,7 +235,8 @@ export class ClosingService {
 
     const created = await this.vouchersService.create(
       {
-        word: VoucherWord.GENERAl,
+        // 结转凭证使用独立凭证字「转」，与手工「记」字凭证分开编号（CL-10）
+        word: VoucherWord.TRANSFER,
         voucherDate,
         entries: built.entries,
         remark: remark.slice(0, 200),
@@ -227,12 +245,21 @@ export class ClosingService {
       true,
     )
 
+    // 结转后损益类余额必须为零，否则说明取数口径有漏（比如辅助核算拆分不全）
+    try {
+      await this.assertProfitCleared(period, profitAccountIds)
+    } catch (e) {
+      await this.vouchersService.unapprove(created.id)
+      await this.vouchersService.remove(created.id)
+      throw e
+    }
+
     let yearEndVoucher: any = null
     if (yearEnd?.entries.length) {
       try {
         yearEndVoucher = await this.vouchersService.create(
           {
-            word: VoucherWord.GENERAl,
+            word: VoucherWord.TRANSFER,
             voucherDate,
             entries: yearEnd.entries,
             remark: `${Math.floor(period / 100)} 年度结转本年利润至未分配利润`.slice(0, 200),
@@ -271,9 +298,16 @@ export class ClosingService {
     return result
   }
 
-  /** 取消结转：删除本期结转凭证（先反审核再删除） */
-  async rollback(dto: ClosingQueryDto): Promise<{ message: string }> {
+  /**
+   * 反结账：删除本期结转凭证（先反审核再删除）。
+   * 属于破坏性操作，必须带原因并落一条审计事件（CL-11）。
+   */
+  async rollback(
+    dto: ClosingRollbackDto,
+    operator: Operator,
+  ): Promise<{ message: string; reason: string }> {
     const period = dto.period ?? currentPeriod()
+    const reason = this.periodService.assertReopenReason(dto.reason)
     const existingList = await this.findClosingVouchers(period)
     if (!existingList.length) throw new NotFoundException('本期尚未结转')
 
@@ -292,7 +326,21 @@ export class ClosingService {
       }
       await this.vouchersService.remove(voucher.id, { allowClosing: true })
     }
-    return { message: `${period} 期间结转已取消` }
+    // 反结账是破坏性操作，必须留痕（谁、什么原因、删了哪几张凭证）
+    await this.systemService.record({
+      userId: operator.id,
+      username: operator.nickname || operator.id,
+      module: 'closing',
+      action: '反结账（取消期末结转）',
+      method: 'POST',
+      path: '/closing/rollback',
+      params: JSON.stringify({
+        period,
+        reason,
+        vouchers: existingList.map((v) => `${v.word}-${v.voucherNo}`),
+      }),
+    })
+    return { message: `${period} 期间结转已取消`, reason }
   }
 
   // ==================== 内部 ====================
@@ -327,15 +375,15 @@ export class ClosingService {
       .addSelect('e.employeeId', 'employeeId')
       .addSelect('SUM(e.debit)', 'debit')
       .addSelect('SUM(e.credit)', 'credit')
+      // 只取「本期发生额」：以前期间必须已结转（见 execute 的按月顺序校验），
+      // 因此以前期间的损益余额恒为零，无需再累计历史发生额。
       .innerJoin(
         Voucher,
         'v',
-        'v.id = e.voucherId AND v.company_id = e.company_id AND v.period <= :period AND v.status = :status AND NOT (v.sourceType = :closingType AND v.sourceId = :closingId)',
+        'v.id = e.voucherId AND v.company_id = e.company_id AND v.period = :period AND v.status = :status',
         {
           period,
           status: VoucherStatus.APPROVED,
-          closingType: VoucherSource.CLOSING,
-          closingId: String(period),
         },
       )
       .groupBy('e.accountId')
@@ -633,6 +681,73 @@ export class ClosingService {
     }
     if (entities.length) await this.initialBalanceRepo.save(entities)
     return { created: entities.length, skipped: false }
+  }
+
+  /**
+   * 找出 period 之前仍有未结转损益余额的期间（升序）。
+   *
+   * 会计上损益类科目每月必须结平，只要以前某期还留有余额，就说明那一期漏结转；
+   * 此时直接结转本期会把两个月的损益混在一张凭证里，报表口径随即失真，因此必须拒绝。
+   */
+  private async findUnclosedProfitPeriods(
+    period: number,
+    profitAccountIds: string[],
+  ): Promise<number[]> {
+    if (!profitAccountIds.length) return []
+    const rows = await this.entryRepo
+      .createQueryBuilder('e')
+      .select('v.period', 'period')
+      .addSelect('SUM(e.debit)', 'debit')
+      .addSelect('SUM(e.credit)', 'credit')
+      .innerJoin(
+        Voucher,
+        'v',
+        'v.id = e.voucherId AND v.company_id = e.company_id AND v.period < :period AND v.status = :status',
+        { period, status: VoucherStatus.APPROVED },
+      )
+      .where('e.accountId IN (:...accountIds)', { accountIds: profitAccountIds })
+      .groupBy('v.period')
+      .getRawMany<{ period: number | string; debit: number | string | null; credit: number | string | null }>()
+
+    const dirty: number[] = []
+    for (const r of rows) {
+      const net = toCents(r.debit ?? 0) - toCents(r.credit ?? 0)
+      if (net !== 0) dirty.push(Number(r.period))
+    }
+    return dirty.sort((a, b) => a - b)
+  }
+
+  /**
+   * 结转后断言：损益类科目在 period 期末的余额必须为零。
+   *
+   * 覆盖「摘要必填/辅助核算拆分不全/取数漏期间」等一切导致结转不干净的场景；
+   * 断言失败会把刚生成的结转凭证回滚，避免库里留下半套数据。
+   */
+  private async assertProfitCleared(
+    period: number,
+    profitAccountIds: string[],
+  ): Promise<void> {
+    if (!profitAccountIds.length) return
+    // 必须把刚生成的结转凭证算进来：结转分录本身就是为了把损益余额冲平，
+    // 排除它去断言「余额为零」永远不成立（任何有损益发生额的期间都会被误拒）。
+    const raw = await this.entryRepo
+      .createQueryBuilder('e')
+      .select('SUM(e.debit)', 'debit')
+      .addSelect('SUM(e.credit)', 'credit')
+      .innerJoin(
+        Voucher,
+        'v',
+        'v.id = e.voucherId AND v.company_id = e.company_id AND v.period <= :period AND v.status = :status',
+        { period, status: VoucherStatus.APPROVED },
+      )
+      .where('e.accountId IN (:...accountIds)', { accountIds: profitAccountIds })
+      .getRawOne<{ debit: number | string | null; credit: number | string | null }>()
+    const net = toCents(raw?.debit ?? 0) - toCents(raw?.credit ?? 0)
+    if (net !== 0) {
+      throw new BadRequestException(
+        `结转后损益类科目余额未清零（差额 ${fromCents(net)} 元），已回滚本次结转，请检查损益发生额与辅助核算`,
+      )
+    }
   }
 
   /** 当前期间的结转凭证（未作废） */

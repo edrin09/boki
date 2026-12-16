@@ -7,9 +7,17 @@ import {
 import { Account } from '../../entities/account.entity'
 import { InitialBalance } from '../../entities/initial-balance.entity'
 import { VoucherEntry } from '../../entities/voucher-entry.entity'
+import { Voucher } from '../../entities/voucher.entity'
 import { BankAccount } from '../../entities/bank-account.entity'
+import { ClassifyRule } from '../../entities/classify-rule.entity'
+import { FixedExpense } from '../../entities/fixed-expense.entity'
+import { CashFlow, IncomeExpense, WriteOff } from '../../entities/business.entity'
+import { InjectRepository } from '@nestjs/typeorm'
+import type { Repository } from 'typeorm'
 import { buildTree, collectDescendantIds, sortTree } from '../../common/utils/tree.util'
-import { AccountCategory, BalanceDirection } from '../../common/enums'
+import { AccountCategory, BalanceDirection, VoucherStatus } from '../../common/enums'
+import { fromCents, toCents } from '../../common/utils/money.util'
+import { collectAccountReferences, registerAccountReference } from './account-reference.registry'
 import { CompanyScopedRepository } from '../../common/company/company.repository'
 import { InjectCompanyRepo } from '../../common/company/company-repo.decorator'
 import type {
@@ -26,6 +34,16 @@ const CATEGORY_CODE_HEAD: Record<string, string> = {
   [AccountCategory.PROFIT]: '6',
 }
 
+/** 编码首位 → 类别（反向映射；未收录的首位返回 null，调用方据此报错） */
+const CODE_HEAD_CATEGORY: Record<string, AccountCategory> = Object.fromEntries(
+  Object.entries(CATEGORY_CODE_HEAD).map(([category, head]) => [head, category as AccountCategory]),
+)
+
+/** 按一级科目编码首位判定类别；首位未知返回 null */
+function categoryFromCodeHead(code: string): AccountCategory | null {
+  return CODE_HEAD_CATEGORY[String(code).charAt(0)] ?? null
+}
+
 @Injectable()
 export class AccountsService {
   constructor(
@@ -34,7 +52,61 @@ export class AccountsService {
     @InjectCompanyRepo(InitialBalance)
     private readonly initialBalanceRepo: CompanyScopedRepository<InitialBalance>,
     @InjectCompanyRepo(BankAccount) private readonly bankRepo: CompanyScopedRepository<BankAccount>,
-  ) {}
+    // 以下为内核业务表的「间接引用」：这些表存科目 id/编码而不是分录，
+    // 漏检会导致删科目后单据悬空（报表/单据页取不到科目）。
+    @InjectRepository(ClassifyRule) private readonly classifyRuleRepo: Repository<ClassifyRule>,
+    @InjectRepository(FixedExpense) private readonly fixedExpenseRepo: Repository<FixedExpense>,
+    @InjectRepository(IncomeExpense) private readonly incomeExpenseRepo: Repository<IncomeExpense>,
+    @InjectRepository(CashFlow) private readonly cashFlowRepo: Repository<CashFlow>,
+    @InjectRepository(WriteOff) private readonly writeOffRepo: Repository<WriteOff>,
+  ) {
+    // 内核自有的引用来源；插件可通过同一注册表追加（如收支单、核销记录）
+    registerAccountReference({
+      id: 'core:voucher-entry',
+      label: '凭证分录',
+      count: (account) => this.entryRepo.count({ where: { accountId: account.id } }),
+    })
+    registerAccountReference({
+      id: 'core:initial-balance',
+      label: '期初余额',
+      count: (account) => this.initialBalanceRepo.count({ where: { accountId: account.id } }),
+    })
+    registerAccountReference({
+      id: 'core:bank-account',
+      label: '资金账户',
+      count: (account) => this.bankRepo.count({ where: { accountCode: account.code } }),
+    })
+    // 以下四项按「科目编码」或「科目 ID」引用，业务表不产生分录，属于间接引用
+    registerAccountReference({
+      id: 'core:classify-rule',
+      label: '归类规则',
+      count: (account) => this.classifyRuleRepo.count({ where: { targetAccountCode: account.code } }),
+    })
+    registerAccountReference({
+      id: 'core:fixed-expense',
+      label: '固定费用',
+      count: (account) => this.fixedExpenseRepo.count({ where: { accountId: account.id } }),
+    })
+    registerAccountReference({
+      id: 'core:income-expense',
+      label: '收支单',
+      count: (account) => this.incomeExpenseRepo.count({ where: { accountId: account.id } }),
+    })
+    registerAccountReference({
+      id: 'core:cash-flow',
+      label: '资金流水',
+      count: async (account) => {
+        const asSource = await this.cashFlowRepo.count({ where: { accountId: account.id } })
+        const asTarget = await this.cashFlowRepo.count({ where: { toAccountId: account.id } })
+        return asSource + asTarget
+      },
+    })
+    registerAccountReference({
+      id: 'core:write-off',
+      label: '核销记录',
+      count: (account) => this.writeOffRepo.count({ where: { accountId: account.id } }),
+    })
+  }
 
   // ==================== 查询 ====================
 
@@ -115,7 +187,31 @@ export class AccountsService {
       if (parent.level >= 4) throw new BadRequestException('科目级次最多 4 级')
     }
 
-    const category = (dto.category ?? parent?.category ?? AccountCategory.ASSET) as AccountCategory
+    // 一级科目：类别由编码首位决定（1 资产 / 2 负债 / 3 权益 / 4 成本 / 6 损益）。
+    // 编码与类别不一致时直接拒绝，避免历史「未知首位编码静默归为资产」的问题。
+    const explicitCode = (dto.code ?? '').trim()
+    let category: AccountCategory
+    if (parent) {
+      category = (dto.category ?? parent.category) as AccountCategory
+      if (dto.category && dto.category !== parent.category) {
+        throw new BadRequestException(
+          `下级科目的类别必须与上级科目一致（上级为 ${parent.category}）`,
+        )
+      }
+    } else {
+      const headCategory = explicitCode ? categoryFromCodeHead(explicitCode) : null
+      if (explicitCode && !headCategory) {
+        throw new BadRequestException(
+          `科目编码「${explicitCode}」首位不合法：一级科目编码必须以 1/2/3/4/6 开头（资产/负债/权益/成本/损益）`,
+        )
+      }
+      if (dto.category && headCategory && dto.category !== headCategory) {
+        throw new BadRequestException(
+          `科目编码「${explicitCode}」首位与所选类别不符（编码表示 ${headCategory}，所选为 ${dto.category}）`,
+        )
+      }
+      category = (dto.category ?? headCategory ?? AccountCategory.ASSET) as AccountCategory
+    }
     const level = parent ? parent.level + 1 : 1
     const fullName = parent ? `${parent.fullName}.${dto.name}` : dto.name
     const direction = (dto.direction ??
@@ -125,7 +221,10 @@ export class AccountsService {
         : BalanceDirection.CREDIT)) as BalanceDirection
 
     // 编码未填则自动生成（档案编码统一由后端分配，前端不再收集）
-    const code = (dto.code ?? '').trim() || (await this.generateCode(parent, category))
+    const code = explicitCode || (await this.generateCode(parent, category))
+    if (!parent && !/^\d{4}$/.test(code)) {
+      throw new BadRequestException('一级科目编码必须是 4 位数字')
+    }
     const exists = await this.accountRepo.findOne({ where: { code } })
     if (exists) throw new ConflictException(`科目编码「${code}」已存在`)
 
@@ -213,16 +312,83 @@ export class AccountsService {
     return saved
   }
 
+  /**
+   * 启用 / 禁用科目。
+   *
+   * 父科目禁用前必须满足「下级全部禁用 且 无余额」，否则报表会出现
+   * 「有明细无合计」的孤儿行。两个条件任一不满足即拒绝，并列出待处理的下级科目。
+   */
   async updateStatus(id: string, status: number): Promise<Account> {
     const account = await this.findOne(id)
-    if (status === 0 && account.isLeaf) {
-      const used = await this.entryRepo.count({ where: { accountId: id } })
-      if (used > 0) {
-        throw new BadRequestException('该科目已有凭证分录，无法禁用')
+
+    if (status === 0) {
+      if (account.isLeaf) {
+        const used = await this.entryRepo.count({ where: { accountId: id } })
+        if (used > 0) {
+          throw new BadRequestException('该科目已有凭证分录，无法禁用')
+        }
+        const balance = await this.accountBalanceCents(account)
+        if (balance !== 0) {
+          throw new BadRequestException(
+            `该科目仍有余额 ${fromCents(Math.abs(balance))} 元，无法禁用；请先结平余额`,
+          )
+        }
+      } else {
+        const all = await this.accountRepo.find()
+        const descendants = collectDescendantIds(all, id)
+        const children = all.filter((a) => descendants.has(a.id) && a.status === 1)
+        if (children.length) {
+          throw new BadRequestException(
+            `请先禁用下级科目：${children.map((a) => a.fullName).join('、')}`,
+          )
+        }
+        // 父科目自身（含已禁用下级）的汇总余额必须为零，否则禁用后报表合计会丢数
+        let sum = 0
+        for (const child of all.filter((a) => descendants.has(a.id))) {
+          sum += await this.accountBalanceCents(child)
+        }
+        sum += await this.accountBalanceCents(account)
+        if (sum !== 0) {
+          throw new BadRequestException(
+            `该科目及其下级仍有余额 ${fromCents(Math.abs(sum))} 元，无法禁用；请先结平余额`,
+          )
+        }
       }
     }
+
     account.status = status
     return this.accountRepo.save(account)
+  }
+
+  /**
+   * 科目的当前余额（分，按科目方向为正）。
+   *
+   * 口径：期初余额（所有年度累计，取最近年度）+ 已审核凭证发生额净额。
+   * 用于禁用前的余额校验，不参与报表取数。
+   */
+  private async accountBalanceCents(account: Account): Promise<number> {
+    const initials = await this.initialBalanceRepo.find({ where: { accountId: account.id } })
+    let cents = 0
+    for (const row of initials) {
+      cents += row.direction === BalanceDirection.DEBIT ? toCents(row.amount) : -toCents(row.amount)
+    }
+
+    const raw = await this.entryRepo
+      .createQueryBuilder('e')
+      .select('SUM(e.debit)', 'debit')
+      .addSelect('SUM(e.credit)', 'credit')
+      .innerJoin(
+        Voucher,
+        'v',
+        'v.id = e.voucherId AND v.company_id = e.company_id AND v.status = :status',
+        { status: VoucherStatus.APPROVED },
+      )
+      .where('e.accountId = :accountId', { accountId: account.id })
+      .getRawOne<{ debit: number | string | null; credit: number | string | null }>()
+
+    cents += toCents(raw?.debit ?? 0) - toCents(raw?.credit ?? 0)
+    // 借方科目余额为正；贷方科目把「贷−借」作为正余额
+    return account.direction === BalanceDirection.DEBIT ? cents : -cents
   }
 
   async remove(id: string): Promise<{ message: string }> {
@@ -234,22 +400,26 @@ export class AccountsService {
       throw new BadRequestException('请先删除下级科目后再删除当前科目')
     }
 
-    const usedEntries = await this.entryRepo.count({ where: { accountId: id } })
-    if (usedEntries > 0) {
-      throw new BadRequestException(`该科目已被 ${usedEntries} 条凭证分录引用，无法删除。可改为「禁用」`)
-    }
-
-    const usedInitial = await this.initialBalanceRepo.count({ where: { accountId: id } })
-    if (usedInitial > 0) {
-      throw new BadRequestException('该科目已录入期初余额，无法删除')
-    }
-
-    const usedBank = await this.bankRepo.count({ where: { accountCode: account.code } })
-    if (usedBank > 0) {
-      throw new BadRequestException('该科目已被资金账户引用，无法删除')
+    // 引用校验走可注册的提供者列表（内核三项 + 插件自注册项），
+    // 这样新增业务表引用科目时不必再改这里，也不会漏检
+    const references = await collectAccountReferences(account)
+    if (references.length) {
+      const detail = references
+        .map((r) => (r.count < 0 ? `${r.label}（引用数未知）` : `${r.label} ${r.count} 条`))
+        .join('、')
+      throw new BadRequestException(`该科目仍被引用：${detail}，无法删除。可改为「禁用」`)
     }
 
     await this.accountRepo.delete({ id } as any)
+
+    // 删除最后一个下级后，父科目必须恢复为末级，否则报表会出现
+    // 「父科目非末级却无任何明细」的孤儿行（AC-05 的同一条约束）。
+    if (account.parentId) {
+      const remaining = await this.accountRepo.count({ where: { parentId: account.parentId } })
+      if (remaining === 0) {
+        await this.accountRepo.update({ id: account.parentId }, { isLeaf: true })
+      }
+    }
     return { message: '删除成功' }
   }
 

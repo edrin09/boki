@@ -20,6 +20,7 @@ import { VouchersModule } from './vouchers/vouchers.module'
 import { InitialBalanceModule } from './initial-balance/initial-balance.module'
 import { BooksModule } from './books/books.module'
 import { ClosingModule } from './closing/closing.module'
+import { PeriodModule } from './period/period.module'
 import { SystemModule } from './system/system.module'
 import { SetupModule } from './setup/setup.module'
 import { MetaModule } from './meta/meta.module'
@@ -42,6 +43,8 @@ const CORE_MODULES = [
   VouchersModule,
   InitialBalanceModule,
   BooksModule,
+  // 会计期间（结账/反结账）：期间锁与结转解耦，是凭证写入的总闸门
+  PeriodModule,
   // 期末结转损益（内核功能：每月月末把损益类科目余额转入本年利润）
   ClosingModule,
   SystemModule,

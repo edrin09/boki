@@ -72,10 +72,21 @@ export class InitialBalanceService {
     return rows.map((r) => this.toVo(r))
   }
 
-  /** 保存（同一年度+科目+辅助核算组合唯一，存在则更新） */
+  /**
+   * 保存（同一年度+科目+辅助核算组合唯一，存在则更新）。
+   *
+   * 返回值在原有字段之外附带 `balance`：该年度的借贷合计与差额，
+   * 供前端「逐条录入实时提示平衡状态」使用（IB-05）。
+   */
   async save(dto: SaveInitialBalanceDto): Promise<any> {
     const account = await this.accountRepo.findOne({ where: { id: dto.accountId } })
     if (!account) throw new NotFoundException('会计科目不存在')
+    // 期初只能录在末级科目：录到父级会与下级余额重复计入报表，且父级禁用校验会失真
+    if (!account.isLeaf) {
+      throw new BadRequestException(
+        `科目「${account.fullName}」不是明细科目，期初余额只能录入最末级科目`,
+      )
+    }
     if (toCents(dto.amount) === 0) {
       throw new BadRequestException('期初金额不能为 0，如需清空请删除该条记录')
     }
@@ -83,30 +94,34 @@ export class InitialBalanceService {
     await this.assertAuxiliaryValid(account, dto)
 
     const existing = await this.findExisting(dto)
+    let saved: InitialBalance
 
     if (existing) {
       existing.direction = dto.direction as BalanceDirection
       existing.amount = dto.amount
       existing.remark = dto.remark ?? null
-      const saved = await this.repo.save(existing)
-      return this.toVo({ ...saved, a_code: account.code, a_name: account.name })
+      saved = await this.repo.save(existing)
+    } else {
+      const entity = this.repo.create({
+        fiscalYear: dto.fiscalYear,
+        accountId: account.id,
+        accountCode: account.code,
+        accountName: account.name,
+        partnerId: dto.partnerId || null,
+        departmentId: dto.departmentId || null,
+        projectId: dto.projectId || null,
+        employeeId: dto.employeeId || null,
+        direction: dto.direction as BalanceDirection,
+        amount: dto.amount,
+        remark: dto.remark ?? null,
+      })
+      saved = await this.repo.save(entity)
     }
 
-    const entity = this.repo.create({
-      fiscalYear: dto.fiscalYear,
-      accountId: account.id,
-      accountCode: account.code,
-      accountName: account.name,
-      partnerId: dto.partnerId || null,
-      departmentId: dto.departmentId || null,
-      projectId: dto.projectId || null,
-      employeeId: dto.employeeId || null,
-      direction: dto.direction as BalanceDirection,
-      amount: dto.amount,
-      remark: dto.remark ?? null,
-    })
-    const saved = await this.repo.save(entity)
-    return this.toVo({ ...saved, a_code: account.code, a_name: account.name })
+    return {
+      ...this.toVo({ ...saved, a_code: account.code, a_name: account.name }),
+      balance: await this.checkBalance(dto.fiscalYear),
+    }
   }
 
   /** 批量保存 */
