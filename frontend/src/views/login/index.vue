@@ -12,22 +12,26 @@
         :model="form"
         :rules="rules"
         size="large"
-        @keyup.enter="onSubmit"
+        method="post"
+        autocomplete="on"
+        @submit.prevent="onSubmit"
       >
         <el-form-item prop="username">
-          <el-input v-model="form.username" placeholder="请输入用户名" clearable>
+          <el-input v-model="form.username" name="username" autocomplete="username"
+            placeholder="请输入用户名（初始账号 admin）" clearable>
             <template #prefix><el-icon><User /></el-icon></template>
           </el-input>
         </el-form-item>
 
         <el-form-item prop="password">
-          <el-input v-model="form.password" type="password" placeholder="请输入密码" show-password clearable>
+          <el-input v-model="form.password" name="password" autocomplete="current-password"
+            type="password" placeholder="请输入密码" show-password clearable>
             <template #prefix><el-icon><Lock /></el-icon></template>
           </el-input>
         </el-form-item>
 
         <el-form-item>
-          <el-button type="primary" class="login__submit" :loading="loading" @click="onSubmit">
+          <el-button type="primary" class="login__submit" :loading="loading" native-type="submit">
             登 录
           </el-button>
         </el-form-item>
@@ -53,8 +57,8 @@ const formRef = ref<FormInstance>()
 const loading = ref(false)
 
 const form = reactive({
-  username: 'admin',
-  password: '123456',
+  username: '',
+  password: '',
 })
 
 const rules: FormRules = {
@@ -65,12 +69,16 @@ const rules: FormRules = {
   ],
 }
 
-async function onSubmit() {
-  const valid = await formRef.value?.validate().catch(() => false)
-  if (!valid) return
-
+async function onSubmit(event: SubmitEvent) {
+  if (loading.value || !(event.currentTarget instanceof HTMLFormElement)) return
+  // 浏览器自动填充可能没有触发 input 事件，提交时以表单实际值为准。
+  const fields = new FormData(event.currentTarget)
+  form.username = String(fields.get('username') ?? '')
+  form.password = String(fields.get('password') ?? '')
   loading.value = true
   try {
+    const valid = await formRef.value?.validate().catch(() => false)
+    if (!valid) return
     await userStore.login(form.username, form.password)
     // 先加载插件（携带插件路由/菜单/插槽），再挂载业务路由；
     // 否则插件贡献的工作台、语音助手等要到刷新后才出现
@@ -84,9 +92,8 @@ async function onSubmit() {
     } else {
       await router.replace(firstAccessiblePath(userStore.profile?.permissions ?? []))
     }
-  } catch (error) {
-    // 错误提示已在拦截器中统一处理
-    console.warn('登录失败', error)
+  } catch {
+    // 拦截器已提示错误，避免将带有登录请求体的异常写到控制台。
   } finally {
     loading.value = false
   }

@@ -58,9 +58,7 @@ namespace BokiShell
         }
 
         /// <summary>
-        /// WebView2 初始化。用户数据目录必须显式指到 ProgramData：
-        /// 默认目录在 exe 同级的 EBWebView 下，而安装目录（Program Files）对普通用户只读，
-        /// 会让 WebView2 初始化直接失败。
+        /// WebView2 使用当前 Windows 用户的独立配置目录。
         /// </summary>
         private async void OnFormShown(object sender, EventArgs e)
         {
@@ -74,6 +72,8 @@ namespace BokiShell
                 web.CoreWebView2.Settings.AreDevToolsEnabled = false;
                 web.CoreWebView2.Settings.IsStatusBarEnabled = false;
                 web.CoreWebView2.Settings.AreBrowserAcceleratorKeysEnabled = true;
+                // 使用 WebView2 自带的保存/更新提示，由用户决定是否记住登录密码。
+                web.CoreWebView2.Profile.IsPasswordAutosaveEnabled = true;
                 web.CoreWebView2.NewWindowRequested += OnNewWindowRequested;
 
                 coreReady = true;

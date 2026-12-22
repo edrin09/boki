@@ -29,7 +29,9 @@ namespace BokiShell
         public static readonly string VaultKeyFile = Path.Combine(Root, "vault.key");
         public static readonly string LogFile = Path.Combine(Logs, "server.log");
         public static readonly string PluginsDir = Path.Combine(Root, "plugins");
-        public static readonly string WebViewData = Path.Combine(Root, "webview2");
+        // 登录会话和自动填充资料不能与同机其他 Windows 账号共用。
+        public static readonly string WebViewData = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppDirName, "webview2");
 
         /// <summary>数据根目录：ProgramData\BOKI。</summary>
         private static string ResolveRoot()
