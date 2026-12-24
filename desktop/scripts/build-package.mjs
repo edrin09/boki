@@ -528,7 +528,7 @@ fs.writeFileSync(hooksOutPath, UTF8_BOM + hooksSrc)
 const marketplaceJs = [
   '/**',
   ' * 远程插件市场配置（由 scripts/build-package.mjs 依据仓库根 .env 自动生成，请勿手改）',
-  ' * 客户端不随包任何插件：出厂即指向远程市场，插件由用户自行安装。',
+  ' * 出厂内置 iam/multi-company/banks 基础功能插件；其余插件由用户从远程市场自行安装。',
   ' * 改配置：编辑仓库根 .env → 重新执行 node scripts/build-package.mjs',
   ' */',
   'module.exports = {',
@@ -643,13 +643,34 @@ copyDir(path.join(backendDir, 'dist'), path.join(stageServer, 'dist'))
 // 清掉历史构建残留的模型目录，否则会被原样带进安装包
 rmrf(path.join(stageServer, 'models'))
 
-// 不随包任何插件与本地市场目录。
-// 新装客户端插件目录为空，插件一律由用户在「插件市场」里从远程市场自行安装；
-// 装好后落在 BOKI_PLUGINS_DIR（桌面端 = ProgramData\BOKI\plugins）。
-// 旧实现曾把 backend/data/plugins 种子和 boki-market/plugins 目录打进包里，
-// 结果是「没配远程地址也能看到自己的包」，问题被掩盖——这里连同兜底一起删除。
+// PL-06：出厂包内置官方基础功能插件集（iam/multi-company/banks），
+// 写入初始 state.json 使插件启动即生效；非内置插件仍唯一来源于远程市场。
+// 内置插件从 boki-market/plugins/<id> 复制（含 node_modules），
+// 打包前已由 prepare-plugin-deps.mjs 校验依赖完整。
+const BUNDLED_PLUGIN_IDS = ['iam', 'multi-company', 'banks']
+
 const staleSeed = path.join(stageServer, 'data', 'plugins')
 rmrf(staleSeed)
+fs.mkdirSync(staleSeed, { recursive: true })
+
+// 写入初始 state.json
+const BUNDLED_STATE = { version: 1, plugins: {} }
+for (const id of BUNDLED_PLUGIN_IDS) {
+  const bm = JSON.parse(fs.readFileSync(path.join(repoRoot, 'boki-market', 'plugins', id, 'manifest.json'), 'utf8'))
+  BUNDLED_STATE.plugins[id] = { enabled: true, version: bm.version, installedAt: new Date().toISOString() }
+}
+fs.writeFileSync(path.join(staleSeed, 'state.json'), JSON.stringify(BUNDLED_STATE, null, 2), 'utf8')
+log(`插件初始状态：${BUNDLED_PLUGIN_IDS.map(id => `${id}@${BUNDLED_STATE.plugins[id].version}`).join(', ')}`)
+
+// 复制内置插件（含 node_modules）
+for (const id of BUNDLED_PLUGIN_IDS) {
+  const src = path.join(repoRoot, 'boki-market', 'plugins', id)
+  const dst = path.join(staleSeed, id)
+  copyDir(src, dst)
+  log(`内置插件 ${id}@${BUNDLED_STATE.plugins[id].version}: ${dirSizeMB(dst).toFixed(1)} MB`)
+}
+
+// 清除本地市场目录（非内置插件唯一来源仍是远程市场）
 const staleMarket = path.join(stageServer, 'marketplace')
 rmrf(staleMarket)
 
@@ -857,14 +878,15 @@ if (leakedAi.length) {
   fail(`安装目录混入了应由插件分发的 AI 运行时/模型：\n  ${leakedAi.join('\n  ')}`)
 }
 
-// 出厂包必须是零插件：残留种子目录会让新装机器带上「自己的包」，掩盖市场问题
-const bundledPluginDirs = [
-  path.join(stageShellDir, 'resources', 'server', 'data', 'plugins'),
-  path.join(stageShellDir, 'resources', 'server', 'marketplace'),
-]
-const leaked = bundledPluginDirs.filter((dir) => fs.existsSync(dir))
+// PL-06：出厂包随包内置官方基础功能插件集（PLUGIN_IDS），
+// 写入初始 state.json，插件启动即生效且仍须验签。
+// 非内置插件仍唯一来源于远程市场；不随包本地市场目录。
+const bundledPluginDir = path.join(stageShellDir, 'resources', 'server', 'data', 'plugins')
+const bundledLeak = path.join(stageShellDir, 'resources', 'server', 'marketplace')
+// 内置插件目录存在（含 iam/multi-company/banks + state.json），但不可有旧市场残留。
+const leaked = [path.join(stageShellDir, 'resources', 'server', 'marketplace')].filter((dir) => fs.existsSync(dir))
 if (leaked.length) {
-  fail(`安装目录里仍有随包插件/市场目录（新客户端必须是空插件）：\n  ${leaked.join('\n  ')}`)
+  fail(`安装目录里仍有旧插件市场目录：\n  ${leaked.join('\n  ')}`)
 }
 
 if (!fs.existsSync(setupFile)) {

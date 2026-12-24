@@ -983,6 +983,21 @@ export const PERMISSION_SEED: SeedPermissionNode[] = [
         path: '/system/plugins',
         sort: 7,
       },
+      {
+        // IC-05：接口级权限码，区别于菜单码 system:company（记账公司菜单）与 dashboard（工作台菜单）
+        code: 'system:company:view',
+        name: '查看公司信息（接口）',
+        module: 'system',
+        type: PermissionType.ACTION,
+        sort: 60,
+      },
+      {
+        code: 'system:dashboard:view',
+        name: '查看工作台数据（接口）',
+        module: 'system',
+        type: PermissionType.ACTION,
+        sort: 61,
+      },
     ],
   },
   {
@@ -1021,10 +1036,19 @@ export const PERMISSION_SEED: SeedPermissionNode[] = [
         path: '/voice',
         sort: 2,
       },
+      {
+        // RC-01：票据提交与复核入账分离，复核独立权限（复核人≠创建人，单人账套开关例外）
+        code: 'voice:audit',
+        name: '票据/语音凭证复核入账',
+        module: 'voice',
+        type: PermissionType.ACTION,
+        path: '/voice',
+        sort: 3,
+      },
     ],
   },
   // 说明：语音助手（voice）是统一 AI 入口：查账/导出只读，记账/上传票据一律先出草稿，
-  // voice:commit 才允许确认入账。
+  // voice:commit 才允许提交复核，voice:audit 才允许复核入账。
 ]
 
 /**
@@ -1071,7 +1095,8 @@ export const ROLE_SEED: Array<{
   {
     code: 'accountant',
     name: '会计',
-    description: '凭证管理、账簿查询、报表查看、基础资料维护',
+    // IC-02：保留一人多岗（既有会计可继续全流程操作），可与 reviewer/bookkeeper 配合拆分；与出纳互斥
+    description: '凭证管理、账簿查询、报表查看、基础资料维护（一人多岗：可与 reviewer/bookkeeper 配合拆分；与出纳互斥）',
     sort: 2,
     permissions: [
       'dashboard',
@@ -1177,12 +1202,17 @@ export const ROLE_SEED: Array<{
       'voice:use',
       // 语音助手的写通道：会计默认可用（写入仍受 voucher:create / voucher:audit / hr:* 二次校验）
       'voice:commit',
+      // RC-01：会计可复核票据入账（仍需满足复核人≠创建人，单人账套开关例外）
+      'voice:audit',
+      'system:company:view',
+      'system:dashboard:view',
     ],
   },
   {
     code: 'cashier',
     name: '出纳',
-    description: '现金银行收支、往来核销、其他收支单据',
+    // IC-11：出纳与会计/财务主管（审核岗）互斥，分配时需确认并记录
+    description: '现金银行收支、往来核销、其他收支单据（与会计、财务主管互斥）',
     sort: 3,
     permissions: [
       'dashboard',
@@ -1216,6 +1246,8 @@ export const ROLE_SEED: Array<{
       'hr:payroll',
       'voice',
       'voice:use',
+      // RC-12：出纳可上传/查看/确认票据（与 AI 一句话写通道共用 voice:commit）
+      'voice:commit',
       'books',
       'books:ledger',
       'books:sub-ledger',
@@ -1223,6 +1255,8 @@ export const ROLE_SEED: Array<{
       'settings',
       'settings:partner',
       'settings:bank',
+      'system:company:view',
+      'system:dashboard:view',
     ],
   },
   {
@@ -1256,6 +1290,67 @@ export const ROLE_SEED: Array<{
       'reports:expense-analysis',
       'reports:monthly-close',
       'reports:overview',
+      'system:company:view',
+      'system:dashboard:view',
+    ],
+  },
+  {
+    // IC-02：审核岗（财务主管）——只审不制单，与出纳互斥
+    code: 'reviewer',
+    name: '财务主管（审核岗）',
+    description: '凭证审核、反审核、红冲与账簿报表查看（只审不制单；与出纳互斥）',
+    sort: 5,
+    permissions: [
+      'dashboard',
+      'voucher',
+      'voucher:list',
+      'voucher:approve',
+      'voucher:unapprove',
+      'voucher:reverse',
+      'voucher:copy',
+      'books',
+      'books:ledger',
+      'books:sub-ledger',
+      'books:balance',
+      'books:trial-balance',
+      'books:closing',
+      'reports',
+      'reports:balance-sheet',
+      'reports:profit-loss',
+      'reports:ledger',
+      'reports:cash-flow',
+      'reports:expense-analysis',
+      'reports:monthly-close',
+      'reports:overview',
+      'voice',
+      'voice:use',
+      // RC-01：财务主管（审核岗）可复核票据入账（仍需满足复核人≠创建人）
+      'voice:audit',
+      'system:company:view',
+      'system:dashboard:view',
+    ],
+  },
+  {
+    // IC-02：记账岗（记账员）——只制单不审核，不涉及票据写；与出纳互斥
+    code: 'bookkeeper',
+    name: '记账员（记账岗）',
+    description: '凭证录入、编辑、复制、红冲与账簿查看（只制单不审核；与出纳互斥）',
+    sort: 6,
+    permissions: [
+      'dashboard',
+      'voucher',
+      'voucher:list',
+      'voucher:create',
+      'voucher:update',
+      'voucher:copy',
+      'voucher:reverse',
+      'books',
+      'books:ledger',
+      'books:balance',
+      'voice',
+      'voice:use',
+      'system:company:view',
+      'system:dashboard:view',
     ],
   },
 ]

@@ -12,6 +12,7 @@
         <el-button type="primary" @click="load"><el-icon><Search /></el-icon>查询</el-button>
         <div class="page-toolbar__spacer" />
         <el-button @click="onExport"><el-icon><Download /></el-icon>导出</el-button>
+        <el-button :loading="printing" @click="onPrint"><el-icon><Printer /></el-icon>打印 PDF</el-button>
       </div>
 
       <el-table v-loading="loading" :data="rows" max-height="calc(100vh - 260px)" show-summary
@@ -53,7 +54,7 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Search, Download } from '@element-plus/icons-vue'
+import { Search, Download, Printer } from '@element-plus/icons-vue'
 import { booksApi } from '@/api'
 import { currentPeriod, formatAmount, periodLabel, CATEGORY_LABELS } from '@/utils/format'
 import { exportExcel } from '@/utils/export'
@@ -64,6 +65,7 @@ const endPeriod = ref<number>(currentPeriod())
 const category = ref('')
 const includeUnapproved = ref(false)
 const loading = ref(false)
+const printing = ref(false)
 
 const rows = ref<any[]>([])
 const totals = ref<any>({})
@@ -131,6 +133,21 @@ function onExport() {
     summary: totals.value,
   })
   ElMessage.success('导出成功')
+}
+
+async function onPrint() {
+  printing.value = true
+  try {
+    await booksApi.printPdf({
+      kind: 'balance',
+      startPeriod: startPeriod.value,
+      endPeriod: endPeriod.value,
+      accountCodes: category.value ? [`${category.value === 'asset' ? '1' : category.value === 'liability' ? '2' : category.value === 'equity' ? '3' : category.value === 'cost' ? '4' : '6'}`] : undefined,
+      includeUnapproved: includeUnapproved.value ? true : undefined,
+    }, `科目余额表_${endPeriod.value}.pdf`)
+  } finally {
+    printing.value = false
+  }
 }
 
 onMounted(load)

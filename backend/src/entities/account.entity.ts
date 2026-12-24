@@ -1,6 +1,22 @@
 import { Column, Entity, Index } from 'typeorm'
 import { BaseEntity } from './base.entity'
 import { AccountCategory, AccountControlRole, AuxiliaryType, BalanceDirection } from '../common/enums'
+import { ValueTransformer } from 'typeorm'
+
+/** 可空百分比税率：保留 null（decimalTransformer 会把 null 转成 0） */
+const nullableRateTransformer: ValueTransformer = {
+  to: (value?: number | string | null) => {
+    if (value === undefined) return undefined
+    if (value === null || value === '') return null
+    const num = typeof value === 'string' ? parseFloat(value) : value
+    return Number.isFinite(num) ? Math.round(num * 100) / 100 : null
+  },
+  from: (value?: string | number | null) => {
+    if (value === null || value === undefined || value === '') return null
+    const num = typeof value === 'string' ? parseFloat(value) : value
+    return Number.isFinite(num) ? Math.round(num * 100) / 100 : null
+  },
+}
 
 /**
  * 会计科目（多级科目树）
@@ -71,4 +87,7 @@ export class Account extends BaseEntity {
 
   @Column({ length: 200, nullable: true })
   remark: string | null
+
+  @Column({ name: 'tax_rate', type: 'decimal', precision: 6, scale: 2, nullable: true, transformer: nullableRateTransformer, comment: '默认税率（%），如 13 表示 13%' })
+  taxRate: number | null
 }

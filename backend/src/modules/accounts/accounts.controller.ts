@@ -10,7 +10,9 @@ import {
   Post,
   Put,
   Query,
+  Req,
 } from '@nestjs/common'
+import type { Request } from 'express'
 import { AccountsService } from './accounts.service'
 import {
   CreateAccountDto,
@@ -18,7 +20,9 @@ import {
   UpdateAccountStatusDto,
 } from './dto/account.dto'
 import { RequirePermissions } from '../../common/decorators/permissions.decorator'
+import { Authenticated } from '../../common/decorators/authenticated.decorator'
 import { Operation } from '../../common/decorators/operation.decorator'
+import { getCurrentUser } from '../../common/utils/request.util'
 
 @Controller('accounts')
 export class AccountsController {
@@ -50,6 +54,7 @@ export class AccountsController {
   }
 
   @Get('options')
+  @Authenticated()
   @Operation('查询明细科目下拉选项')
   options() {
     return this.accountsService.findLeafOptions()
@@ -73,8 +78,12 @@ export class AccountsController {
   @Put(':id')
   @RequirePermissions('account:update')
   @Operation('编辑会计科目')
-  update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateAccountDto) {
-    return this.accountsService.update(id, dto)
+  update(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateAccountDto,
+    @Req() req: Request,
+  ) {
+    return this.accountsService.update(id, dto, getCurrentUser(req))
   }
 
   @Put(':id/status')
@@ -91,7 +100,7 @@ export class AccountsController {
   @HttpCode(HttpStatus.OK)
   @RequirePermissions('account:delete')
   @Operation('删除会计科目')
-  remove(@Param('id', ParseUUIDPipe) id: string) {
-    return this.accountsService.remove(id)
+  remove(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
+    return this.accountsService.remove(id, getCurrentUser(req))
   }
 }

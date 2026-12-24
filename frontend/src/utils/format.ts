@@ -124,6 +124,8 @@ export function periodLabel(period: number | null | undefined): string {
 /** 凭证字选项 */
 export const VOUCHER_WORDS = [
   { label: '记账凭证', value: '记' },
+  { label: '收款凭证', value: '收' },
+  { label: '付款凭证', value: '付' },
   { label: '现金凭证', value: '现' },
   { label: '银行凭证', value: '银' },
   { label: '转账凭证', value: '转' },
@@ -134,6 +136,8 @@ export function voucherStatusMeta(status: string): { label: string; type: 'info'
   switch (status) {
     case 'approved':
       return { label: '已审核', type: 'success' }
+    case 'posted':
+      return { label: '已入账', type: 'success' }
     case 'cancelled':
       return { label: '已作废', type: 'danger' }
     case 'draft':

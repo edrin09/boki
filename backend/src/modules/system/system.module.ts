@@ -1,6 +1,7 @@
 import { Global, Module } from '@nestjs/common'
 import { TypeOrmModule } from '@nestjs/typeorm'
 import { SysLog } from '../../entities/sys-log.entity'
+import { SysLoginLog } from '../../entities/sys-login-log.entity'
 import { User } from '../../entities/user.entity'
 import { Account } from '../../entities/account.entity'
 import { Voucher } from '../../entities/voucher.entity'
@@ -13,7 +14,7 @@ import { SystemController } from './system.controller'
 @Global()
 @Module({
   imports: [
-    TypeOrmModule.forFeature([SysLog, User, Account, Voucher, VoucherEntry, SysConfig, Company]),
+    TypeOrmModule.forFeature([SysLog, SysLoginLog, User, Account, Voucher, VoucherEntry, SysConfig, Company]),
   ],
   controllers: [SystemController],
   providers: [SystemService],

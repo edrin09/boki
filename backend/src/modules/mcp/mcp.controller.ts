@@ -3,6 +3,7 @@ import type { Request, Response } from 'express'
 import { ForbiddenException } from '@nestjs/common'
 import { requireCompanyId } from '../../common/company/company-context'
 import { SkipWrap } from '../../common/decorators/skip-wrap.decorator'
+import { Authenticated } from '../../common/decorators/authenticated.decorator'
 import { getCurrentUser } from '../../common/utils/request.util'
 import { McpToolRegistry } from './mcp-tool.registry'
 import { MCP_PROTOCOL_VERSION, RpcError } from './mcp.types'
@@ -28,6 +29,7 @@ export class McpController {
 
   /** 有些客户端会先 GET 探测 SSE 通道：明确告诉它本服务只用 POST */
   @Get()
+  @Authenticated()
   @SkipWrap()
   probe(@Res() res: Response): void {
     res.status(405).json({
@@ -41,6 +43,7 @@ export class McpController {
 
   @Post()
   @HttpCode(200)
+  @Authenticated()
   @SkipWrap()
   async rpc(
     @Body() body: JsonRpcRequest | JsonRpcRequest[],

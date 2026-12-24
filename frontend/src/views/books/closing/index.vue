@@ -103,18 +103,15 @@
             <el-table-column prop="accountName" label="科目名称" min-width="160" />
             <el-table-column label="辅助核算" min-width="140">
               <template #default="{ row }">
-                <span
-                  v-if="!row.partnerName && !row.departmentName && !row.projectName && !row.employeeName"
+                <span v-if="!auxItems(row).length">-</span>
+                <el-tag
+                  v-for="it in auxItems(row)"
+                  :key="it.code"
+                  size="small"
+                  :type="it.type"
+                  class="aux-tag"
                 >
-                  -
-                </span>
-                <el-tag v-if="row.partnerName" size="small" class="aux-tag">{{ row.partnerName }}</el-tag>
-                <el-tag v-if="row.departmentName" size="small" class="aux-tag">
-                  {{ row.departmentName }}
-                </el-tag>
-                <el-tag v-if="row.projectName" size="small" class="aux-tag">{{ row.projectName }}</el-tag>
-                <el-tag v-if="row.employeeName" size="small" type="warning" class="aux-tag">
-                  {{ row.employeeName }}
+                  {{ it.name }}
                 </el-tag>
               </template>
             </el-table-column>
@@ -160,6 +157,39 @@ import { closingApi, voucherApi } from '@/api'
 import { currentPeriod, formatAmount, periodLabel } from '@/utils/format'
 import { exportExcel } from '@/utils/export'
 import PeriodPicker from '@/components/common/PeriodPicker.vue'
+import { useBasicStore } from '@/stores/basic'
+
+const basicStore = useBasicStore()
+
+const LEGACY_AUX_FIELDS: Record<string, { id: string; name: string }> = {
+  partner: { id: 'partnerId', name: 'partnerName' },
+  department: { id: 'departmentId', name: 'departmentName' },
+  project: { id: 'projectId', name: 'projectName' },
+  employee: { id: 'employeeId', name: 'employeeName' },
+}
+
+interface ClosingAuxTag {
+  code: string
+  name: string
+  type?: 'warning'
+}
+
+/** 辅助核算标签：维度来自定义 + 行内历史维度，不写死枚举 */
+function auxItems(row: any): ClosingAuxTag[] {
+  const codes: string[] = basicStore.auxDimensions.map((d) => d.code)
+  for (const code of [...Object.keys(row?.aux ?? {}), ...Object.keys(row?.auxNames ?? {})]) {
+    if (!codes.includes(code)) codes.push(code)
+  }
+  const items: ClosingAuxTag[] = []
+  for (const code of codes) {
+    const legacy = LEGACY_AUX_FIELDS[code]
+    const valueId = row?.aux?.[code] ?? (legacy ? row?.[legacy.id] : undefined)
+    if (!valueId) continue
+    const name = row?.auxNames?.[code] ?? (legacy ? row?.[legacy.name] : undefined) ?? valueId
+    items.push({ code, name: String(name), type: code === 'employee' ? 'warning' : undefined })
+  }
+  return items
+}
 
 const period = ref<number>(currentPeriod())
 const loading = ref(false)
@@ -204,7 +234,11 @@ async function onExecute() {
   }
   busy.value = true
   try {
-    const result = await closingApi.execute({ period: period.value, voucherDate: d.voucherDate })
+    const result = await closingApi.execute({
+      period: period.value,
+      voucherDate: d.voucherDate,
+      fingerprint: d.fingerprint,
+    })
     const cf = result?.yearEnd?.carryForward
     if (cf?.skipped) {
       ElMessage.success('结转成功；下一年期初余额已存在，未覆盖')
@@ -214,6 +248,14 @@ async function onExecute() {
       ElMessage.success('结转成功，已生成结转凭证')
     }
     await load()
+    const conflicts: string[] = cf?.manualConflicts ?? []
+    if (conflicts.length) {
+      await ElMessageBox.alert(
+        `下一年期初余额已存在手工录入，已保留人工数据，未覆盖以下科目：${conflicts.join('、')}`,
+        '期初余额冲突提示',
+        { type: 'warning', confirmButtonText: '知道了' },
+      ).catch(() => undefined)
+    }
   } catch {
     /* 错误已提示 */
   } finally {
@@ -268,8 +310,7 @@ function onExport() {
         title: '辅助核算',
         prop: 'aux',
         width: 22,
-        format: (r: any) =>
-          [r.partnerName, r.departmentName, r.projectName, r.employeeName].filter(Boolean).join('/'),
+        format: (r: any) => auxItems(r).map((it) => it.name).join('/'),
       },
       { title: '余额方向', prop: 'direction', width: 12, format: (r: any) => (r.direction === 'debit' ? '借' : '贷') },
       { title: '结转金额', prop: 'amount', width: 16, amount: true },
@@ -281,7 +322,10 @@ function onExport() {
 }
 
 watch(period, load)
-onMounted(load)
+onMounted(() => {
+  basicStore.loadAuxDimensions()
+  load()
+})
 </script>
 
 <style scoped lang="scss">

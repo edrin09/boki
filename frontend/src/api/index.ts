@@ -1,4 +1,4 @@
-import { get, post, put, del, download, downloadPost, postBlob, fileStamp, type ApiResult } from './http'
+import { get, post, put, del, download, downloadPost, postBlob, fileStamp, type ApiResult, type RequestOptions } from './http'
 
 /** 统一导出，业务模块从这里引用 */
 export * from './http'
@@ -19,14 +19,63 @@ export interface CompanyBrief {
 export interface AuthResult {
   accessToken: string
   expiresIn: string
+  refreshToken?: string
+  refreshExpiresIn?: string
   user: any
   company: CompanyBrief | null
   companies: CompanyBrief[]
+  /** IC-07：首次登录或弱密码时需强制修改密码 */
+  mustChangePassword?: boolean
+  /** AU-06：近期多次登录失败时的异常登录提醒 */
+  loginWarning?: string
+  /** SE-04：已启用 TOTP 时密码校验后仅返回挑战，不返回业务令牌 */
+  requireTotp?: boolean
+  totpToken?: string
+}
+
+export interface TotpStatus {
+  enabled: boolean
+  totpEnabled?: boolean
+  confirmedAt?: string | null
+}
+
+export interface TotpSetupResult {
+  secret: string
+  otpauthUri: string
+  otpauthUrl?: string
+  issuer?: string
+  account?: string
+}
+
+export interface LoginRecordItem {
+  id: string
+  event: string
+  success: boolean
+  ip?: string | null
+  userAgent?: string | null
+  failReason?: string | null
+  createdAt: string
+}
+
+export interface LoginRecordsResult {
+  total: number
+  page: number
+  pageSize: number
+  items: LoginRecordItem[]
 }
 
 export const authApi = {
   login: (data: { username: string; password: string }) =>
     post<AuthResult>('/auth/login', data),
+  /** SE-04：两步验证登录（challenge + 6 位动态码） */
+  verifyTotpLogin: (data: { totpToken: string; code: string }) =>
+    post<AuthResult>('/auth/totp/verify-login', data),
+  totpStatus: () => get<TotpStatus>('/auth/totp/status'),
+  totpSetup: () => post<TotpSetupResult>('/auth/totp/setup'),
+  totpConfirm: (data: { code: string }) =>
+    post<{ enabled: boolean; confirmedAt?: string }>('/auth/totp/confirm', data),
+  totpDisable: (data: { password: string; code: string }) =>
+    post<{ enabled: boolean; message?: string }>('/auth/totp/disable', data),
   profile: () => get<any>('/auth/profile'),
   /** 可管理的公司列表 */
   companies: () => get<CompanyBrief[]>('/auth/companies'),
@@ -35,6 +84,9 @@ export const authApi = {
   logout: () => post('/auth/logout'),
   changePassword: (data: { oldPassword: string; newPassword: string }) =>
     post('/auth/change-password', data),
+  /** SE-02：我的登录记录（仅本人） */
+  loginRecords: (params?: { page?: number; pageSize?: number; event?: string }) =>
+    get<LoginRecordsResult>('/auth/login-records', params),
 }
 
 // ============ 记账公司管理 ============
@@ -69,9 +121,20 @@ export const systemApi = {
     taxDeclareCycle?: string
     autoPostEnabled?: number
     autoPostThreshold?: number
+    /** 账套模式：1=允许制单人自审（单人账套），0=禁止自审（制单与审核必须分离） */
+    allowSelfApproval?: number
   }) => put('/system/company', data),
   logs: (params?: Record<string, any>) => get<any>('/system/logs', params),
-  cleanLogs: (data: { keepDays?: number }) => post('/system/logs/clean', data),
+  /** AU-05：校验操作日志哈希链 */
+  verifyLogs: () => get<{ valid: boolean; total: number; firstBrokenId?: string | null; brokenReason?: string }>('/system/logs/verify'),
+  /** AU-05：归档后清理历史日志（至少保留 7 天） */
+  cleanLogs: (data: { keepDays?: number }) =>
+    post<{ message: string; archivedCount: number; archiveFile: string | null; archiveHash: string | null; deletedCount: number }>(
+      '/system/logs/clean',
+      data,
+    ),
+  /** AU-06：登录日志分页查询 */
+  loginLogs: (params?: Record<string, any>) => get<any>('/system/login-logs', params),
   backups: () => get<any[]>('/system/backups'),
   createBackup: () => post<{ filename: string; size: number }>('/system/backups'),
   restore: (data: { filename: string; confirm: boolean }) =>
@@ -139,9 +202,12 @@ export const userApi = {
   create: (data: any) => post('/users', data),
   update: (id: string, data: any) => put(`/users/${id}`, data),
   updateStatus: (id: string, status: number) => put(`/users/${id}/status`, { status }),
-  assignRoles: (id: string, roleIds: string[]) => put(`/users/${id}/roles`, { roleIds }),
+  assignRoles: (id: string, roleIds: string[], confirmExclusion = false) =>
+    put(`/users/${id}/roles`, { roleIds, confirmExclusion }),
   resetPassword: (id: string, password: string) =>
     post(`/users/${id}/reset-password`, { password }),
+  /** SE-02：管理员强制用户下线 */
+  forceLogout: (id: string) => post(`/users/${id}/force-logout`),
   remove: (id: string) => del(`/users/${id}`),
 }
 
@@ -153,6 +219,7 @@ export const roleApi = {
   update: (id: string, data: any) => put(`/roles/${id}`, data),
   assignPermissions: (id: string, permissionIds: string[]) =>
     put(`/roles/${id}/permissions`, { permissionIds }),
+  resetPermissions: (id: string) => post(`/roles/${id}/permissions/reset`),
   remove: (id: string) => del(`/roles/${id}`),
 }
 
@@ -216,7 +283,7 @@ export const accountApi = {
 
 export const partnerApi = {
   list: (params?: Record<string, any>) => get<any>('/partners', params),
-  options: (type?: string) => get<any[]>('/partners/options', { type }),
+  options: (type?: string, config?: RequestOptions) => get<any[]>('/partners/options', { type }, config),
   detail: (id: string) => get<any>(`/partners/${id}`),
   create: (data: any) => post('/partners', data),
   batchCreate: (items: any[]) => post<any>('/partners/batch', { items }),
@@ -226,7 +293,7 @@ export const partnerApi = {
 
 export const bankApi = {
   list: (params?: Record<string, any>) => get<any>('/banks', params),
-  options: (type?: string) => get<any[]>('/banks/options', { type }),
+  options: (type?: string, config?: RequestOptions) => get<any[]>('/banks/options', { type }, config),
   detail: (id: string) => get<any>(`/banks/${id}`),
   create: (data: any) => post('/banks', data),
   update: (id: string, data: any) => put(`/banks/${id}`, data),
@@ -236,7 +303,7 @@ export const bankApi = {
 export const departmentApi = {
   list: (params?: Record<string, any>) => get<any[]>('/departments', params),
   tree: (params?: Record<string, any>) => get<any[]>('/departments/tree', params),
-  options: () => get<any[]>('/departments/options'),
+  options: (config?: RequestOptions) => get<any[]>('/departments/options', undefined, config),
   create: (data: any) => post('/departments', data),
   update: (id: string, data: any) => put(`/departments/${id}`, data),
   remove: (id: string) => del(`/departments/${id}`),
@@ -244,7 +311,7 @@ export const departmentApi = {
 
 export const projectApi = {
   list: (params?: Record<string, any>) => get<any>('/projects', params),
-  options: () => get<any[]>('/projects/options'),
+  options: (config?: RequestOptions) => get<any[]>('/projects/options', undefined, config),
   ledger: () => get<any[]>('/projects/ledger'),
   detail: (id: string) => get<any>(`/projects/${id}`),
   /** 导入合同 PDF，自动识别合同编号/金额/客户 */
@@ -267,6 +334,7 @@ export const initialBalanceApi = {
   batch: (data: any) => post('/initial-balances/batch', data),
   remove: (id: string) => del(`/initial-balances/${id}`),
   clearYear: (fiscalYear: number) => del('/initial-balances', { params: { fiscalYear } }),
+  unlock: (data: { fiscalYear: number; reason: string }) => post('/initial-balances/unlock', data),
 }
 
 // ============ 凭证 ============
@@ -280,7 +348,75 @@ export const voucherApi = {
   create: (data: any) => post('/vouchers', data),
   update: (id: string, data: any) => put(`/vouchers/${id}`, data),
   approve: (id: string) => post(`/vouchers/${id}/approve`),
-  unapprove: (id: string) => post(`/vouchers/${id}/unapprove`),
+  unapprove: (id: string, reason?: string) => post(`/vouchers/${id}/unapprove`, { reason }),
+  /** VO-09 记账：已审核 → 已入账（进入账簿并生成资金单据） */
+  post: (id: string) => post(`/vouchers/${id}/post`),
+  /** VO-09 取消记账：已入账 → 已审核（退出账簿并删除本凭证资金单据） */
+  unpost: (id: string) => post(`/vouchers/${id}/unpost`),
+  /** 批量记账：逐张处理，返回 { ok, failed } */
+  batchPost: (ids: string[]) =>
+    post<{ ok: Array<{ id: string; no: string }>; failed: Array<{ id: string; no: string; message: string }> }>(
+      '/vouchers/batch-post',
+      { ids },
+    ),
+  /** 批量取消记账：逐张处理，返回 { ok, failed } */
+  batchUnpost: (ids: string[]) =>
+    post<{ ok: Array<{ id: string; no: string }>; failed: Array<{ id: string; no: string; message: string }> }>(
+      '/vouchers/batch-unpost',
+      { ids },
+    ),
+  /** VO-15 批量审核：逐张复用单张审核校验，返回 { ok, failed } */
+  batchApprove: (ids: string[]) =>
+    post<{ ok: Array<{ id: string; no: string }>; failed: Array<{ id: string; no: string; message: string }> }>(
+      '/vouchers/batch-approve',
+      { ids },
+    ),
+  /** VO-15 导出 xlsx：ids 优先，否则按当前筛选条件（period/word/status/keyword） */
+  exportXlsx: (data: Record<string, any>, filename?: string) =>
+    downloadPost('/vouchers/export', data, filename),
+  /** VO-15 打印数据：每张凭证完整分录与借贷合计；AU-07 服务端同时写入打印日志 */
+  printData: (data: Record<string, any>) =>
+    post<{ list: any[]; total: number; printedAt?: string; template?: string; printCount?: number }>('/vouchers/print-data', data),
+  /** GAP-10 凭证 PDF 打印：服务端生成 PDF 并写入 AU-07 打印日志 */
+  printPdf: (data: Record<string, any>, filename?: string) =>
+    downloadPost('/vouchers/print-pdf', data, filename || '凭证打印.pdf'),
+  /** AU-07 打印次数统计（凭证级打印次数、最近打印人/时间、未打印数量） */
+  printStats: (params?: Record<string, any>) =>
+    get<any>('/vouchers/print-stats', params),
+  /** AU-07 单张凭证的打印日志 */
+  printLogs: (id: string) => get<any>(`/vouchers/${id}/print-logs`),
+  /** AU-10 全量校验凭证附件磁盘哈希与登记哈希 */
+  verifyAttachments: () =>
+    post<{ summary: any; list: any[]; abnormal: any[] }>('/vouchers/attachments/verify', {}),
+  /** VO-06 修改历史（按 rev_no 升序，首条是首次修改前快照） */
+  revisions: (id: string) => get<any[]>(`/vouchers/${id}/revisions`),
+  /** AU-04：凭证状态流转历史（按时间升序） */
+  statusLogs: (id: string) => get<any[]>(`/vouchers/${id}/status-logs`),
+  /** AU-03：凭证操作记录（sys_log 按 record_id） */
+  logs: (id: string) => get<any>(`/vouchers/${id}/logs`),
+  /** VO-07 单据候选：可关联的票据与已上传附件 */
+  evidence: (id: string) => get<any>(`/vouchers/${id}/evidence`),
+  /** VO-07 上传凭证附件（multipart/form-data，字段名 file） */
+  uploadAttachment: (id: string, file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return post<any>(`/vouchers/${id}/attachments`, form)
+  },
+  /** VO-07 移除凭证附件 */
+  removeAttachment: (id: string, attachmentId: string) =>
+    del<any>(`/vouchers/${id}/attachments/${attachmentId}`),
+  /** VO-07 下载凭证附件 */
+  downloadAttachment: (id: string, attachmentId: string, filename: string) =>
+    download(`/vouchers/${id}/attachments/${attachmentId}/download`, undefined, filename),
+  /** VO-07 预览凭证附件（带鉴权的二进制流，页面内生成 blob URL） */
+  previewAttachment: (id: string, attachmentId: string) =>
+    get(`/vouchers/${id}/attachments/${attachmentId}/preview`, undefined, { responseType: 'blob' }),
+  /** VO-07 关联已有票据 */
+  attachReceipt: (id: string, receiptId: string) =>
+    post<{ receiptCount: number }>(`/vouchers/${id}/receipts`, { receiptId }),
+  /** VO-07 解除票据关联 */
+  detachReceipt: (id: string, receiptId: string) =>
+    del<{ receiptCount: number }>(`/vouchers/${id}/receipts/${receiptId}`),
   cancel: (id: string, reason?: string) => post(`/vouchers/${id}/cancel`, { reason }),
   /** 红字冲销 */
   reverse: (id: string, data?: { reversalDate?: string; reason?: string }) =>
@@ -294,6 +430,16 @@ export const voucherApi = {
   /** 辅助核算历史：该往来单位 / 员工 / 项目名下的凭证、收付款单、借款、报销、工资 */
   auxHistory: (kind: 'partner' | 'employee' | 'project', id: string) =>
     get<any>('/vouchers/aux-history', { kind, id }),
+  /** 断号检查：返回本期该凭证字的已用号、缺号、重号、已删号 */
+  numberCheck: (period: number, word = '记') =>
+    get<{
+      period: number
+      word: string
+      existing: number[]
+      missing: number[]
+      duplicated: number[]
+      deleted: number[]
+    }>('/vouchers/number-check', { period, word }),
 }
 
 // ============ 期末结转 ============
@@ -301,11 +447,24 @@ export const closingApi = {
   /** 结转预览（本期损益余额 + 将生成的结转分录） */
   preview: (period: number) => get<any>('/closing/preview', { period }),
   /** 执行结转（生成已审核的结转凭证） */
-  execute: (data: { period: number; voucherDate?: string; remark?: string }) =>
+  execute: (data: { period: number; voucherDate?: string; remark?: string; fingerprint?: string }) =>
     post<any>('/closing/execute', data),
   /** 取消结转（删除本期结转凭证） */
   rollback: (period: number, reason: string) =>
     post<{ message: string; reason: string }>('/closing/rollback', { period, reason }),
+}
+
+// ============ 税务管理（P6 GAP-13） ============
+export const taxApi = {
+  /** 增值税申报底稿 */
+  vatReturn: (period: number | string) => get<any>('/tax/vat-return', { period }),
+  /** 税务配置 */
+  config: () => get<any>('/tax/config'),
+  updateConfig: (data: Record<string, any>) => put<any>('/tax/config', data),
+  /** 附加税计提（同期间幂等） */
+  accrueSurcharge: (period: number | string) => post<any>('/tax/surcharge/accrue', { period: String(period) }),
+  /** 按底稿/完税凭证明细生成缴税凭证 */
+  paymentVoucher: (data: Record<string, any>) => post<any>('/tax/payment-voucher', data),
 }
 
 // ============ 现金银行 / 往来 / 其他收支 ============
@@ -315,6 +474,9 @@ export const cashBankApi = {
   create: (data: any) => post('/cash-bank', data),
   update: (id: string, data: any) => put(`/cash-bank/${id}`, data),
   remove: (id: string) => del(`/cash-bank/${id}`),
+  /** CB-05 资金单据独立审核 / 反审核（与凭证状态解耦） */
+  approve: (id: string) => post(`/cash-bank/${id}/approve`),
+  unapprove: (id: string) => post(`/cash-bank/${id}/unapprove`),
 }
 
 // ============ 银行流水（对账单导入） ============
@@ -333,6 +495,26 @@ export const bankStmtApi = {
   book: (id: string, data: { bizType: string; accountId: string; summary?: string; employeeId?: string; partnerId?: string }) =>
     post<any>(`/bank-stmt/${id}/book`, data),
   batchBook: () => post<any>('/bank-stmt/batch-book', {}),
+  /** 逐笔勾对候选匹配（CB-01/CB-04） */
+  candidates: (stmtRowId: string, dateTolerance?: number) =>
+    get<any>('/bank-stmt/candidates', { stmtRowId, dateTolerance }),
+  refreshCandidates: (id: string, dateTolerance?: number) =>
+    post<any>(`/bank-stmt/${id}/candidates/refresh`, {}, { params: { dateTolerance } }),
+  match: (id: string, data: { targetType: string; targetId: string; amount?: number; remark?: string }) =>
+    post<any>(`/bank-stmt/${id}/match`, data),
+  unmatch: (matchId: string) => del(`/bank-stmt/match/${matchId}`),
+  matches: (id: string) => get<any>(`/bank-stmt/${id}/matches`),
+  /** 批量审核由流水入账生成的草稿凭证 */
+  batchApprove: (data?: { ids?: string[] }) => post<any>('/bank-stmt/batch-approve', data ?? {}),
+  /** 未达账项（GAP-09） */
+  outstanding: (params: { bankAccountId: string; endPeriod?: number }) =>
+    get<any>('/bank-stmt/outstanding', params),
+  createOutstanding: (data: any) => post<any>('/bank-stmt/outstanding', data),
+  updateOutstanding: (id: string, data: any) => put<any>(`/bank-stmt/outstanding/${id}`, data),
+  removeOutstanding: (id: string) => del(`/bank-stmt/outstanding/${id}`),
+  /** 标准银行存款余额调节表 */
+  statement: (bankAccountId: string, endPeriod?: number) =>
+    get<any>('/bank-stmt/statement', { bankAccountId, endPeriod }),
   skip: (id: string, remark?: string) => post<any>(`/bank-stmt/${id}/skip`, { remark }),
   restore: (id: string) => post<any>(`/bank-stmt/${id}/restore`),
   remove: (id: string) => del(`/bank-stmt/${id}`),
@@ -342,9 +524,16 @@ export const bankStmtApi = {
 export const arApApi = {
   receivable: (params?: Record<string, any>) => get<any>('/ar-ap/receivable', params),
   payable: (params?: Record<string, any>) => get<any>('/ar-ap/payable', params),
+  /** CB-11：未结项（分录级） */
+  openItems: (params?: Record<string, any>) => get<any>('/ar-ap/open-items', params),
+  /** GAP-08：往来账龄分析 */
+  aging: (params?: Record<string, any>) => get<any>('/ar-ap/aging', params),
   writeOffs: (params?: Record<string, any>) => get<any>('/ar-ap/write-offs', params),
+  writeOffDetail: (id: string) => get<any>(`/ar-ap/write-offs/${id}`),
   createWriteOff: (data: any) => post('/ar-ap/write-off', data),
-  removeWriteOff: (id: string) => del(`/ar-ap/write-off/${id}`),
+  /** CB-11：作废核销（逻辑作废，不再物理删除） */
+  removeWriteOff: (id: string, reason?: string) =>
+    del(`/ar-ap/write-off/${id}${reason ? `?reason=${encodeURIComponent(reason)}` : ''}`),
 }
 
 export const incomeExpenseApi = {
@@ -373,7 +562,8 @@ export const fixedExpenseApi = {
 // ============ 员工 / 报销 / 工资 ============
 export const employeeApi = {
   list: (params?: Record<string, any>) => get<any>('/employees', params),
-  options: (onlyOnJob?: boolean) => get<any[]>('/employees/options', { onlyOnJob }),
+  options: (onlyOnJob?: boolean, config?: RequestOptions) =>
+    get<any[]>('/employees/options', { onlyOnJob }, config),
   detail: (id: string) => get<any>(`/employees/${id}`),
   /** 员工欠款明细：借款单列表 + 核销流水 + 汇总 */
   debts: (id: string) => get<any>(`/employees/${id}/loans`),
@@ -490,6 +680,35 @@ export const booksApi = {
   subLedger: (params?: Record<string, any>) => get<any>('/books/sub-ledger', params),
   balance: (params?: Record<string, any>) => get<any>('/books/balance', params),
   trialBalance: (params?: Record<string, any>) => get<any>('/books/trial-balance', params),
+  /** GAP-18 科目汇总表 */
+  accountSummary: (params?: Record<string, any>) => get<any>('/books/account-summary', params),
+  /** GAP-18 凭证汇总表 */
+  voucherSummary: (params?: Record<string, any>) => get<any>('/books/voucher-summary', params),
+  /** GAP-17 辅助核算余额表 */
+  auxBalance: (params?: Record<string, any>) => get<any>('/books/aux-balance', params),
+  /** 年初数比对：本年年初 vs 上年年末（IB-08） */
+  yearBeginCompare: (params?: Record<string, any>) =>
+    get<any>('/books/year-begin-compare', params),
+  /** GAP-10 账簿 PDF 打印：kind=balance|trial-balance|ledger */
+  printPdf: (params: Record<string, any>, filename?: string) =>
+    download('/books/print', { ...params, format: 'pdf' }, filename || '账簿打印.pdf'),
+}
+
+// ============ 辅助核算维度（按注册表动态返回） ============
+export interface AuxDimensionDef {
+  code: string
+  name: string
+  entityType?: string
+  sort?: number
+  source?: string
+}
+
+export const auxDimensionApi = {
+  /** 启用且已注册 provider 的维度定义 */
+  list: () => get<AuxDimensionDef[]>('/aux-dimensions'),
+  /** 当前公司的维度选项 */
+  options: (code: string, keyword?: string, config?: RequestOptions) =>
+    get<any[]>(`/aux-dimensions/${encodeURIComponent(code)}/options`, { keyword }, config),
 }
 
 // ============ 报表 ============
@@ -502,6 +721,36 @@ export const reportApi = {
   monthlyClose: (params?: Record<string, any>) => get<any>('/reports/monthly-close', params),
   overview: (params?: Record<string, any>) => get<any>('/reports/overview', params),
   cockpit: (params?: Record<string, any>) => get<any>('/reports/cockpit', params),
+  /** RP-03/RP-04 报表项目映射维护 */
+  itemMaps: (reportCode?: string) => get<any>('/reports/item-maps', reportCode ? { reportCode } : undefined),
+  createItemMap: (data: { reportCode: string; itemCode: string; accountCodePrefix: string }) =>
+    post<any>('/reports/item-maps', data),
+  deleteItemMap: (id: string) => del<any>(`/reports/item-maps/${id}`),
+  resetItemMaps: (reportCode: string) => post<any>('/reports/item-maps/reset', {}, { params: { reportCode } }),
+  /** RP-03 利润表出表登记（存在未映射损益类科目时被拦截） */
+  issueProfitLoss: (data: Record<string, any>) => post<any>('/reports/profit-loss/issue', data),
+  revokeProfitLossIssue: (period: number) => del<any>(`/reports/profit-loss/issue/${period}`),
+  /** RP-07 正式导出（XLSX/PDF 服务端生成） */
+  exportReport: (type: 'balance-sheet' | 'profit-loss' | 'cash-flow', format: 'xlsx' | 'pdf', params?: Record<string, any>, filename?: string) =>
+    download('/reports/export', { ...(params || {}), type, format }, filename || `report_${type}_${format}.${format}`),
+  /** GAP-16 报表附注 */
+  notes: (params: { reportCode: string; period: number }) => get<any>('/reports/notes', params),
+  createNote: (data: Record<string, any>) => post<any>('/reports/notes', data),
+  updateNote: (id: string, data: Record<string, any>) => put<any>(`/reports/notes/${id}`, data),
+  deleteNote: (id: string) => del<any>(`/reports/notes/${id}`),
+  reconcileNotes: (params: { reportCode: string; period: number; fiscalYear?: number; includeUnapproved?: boolean }) =>
+    get<any>('/reports/notes/reconcile', params),
+  /** RP-08 月度结账检查（内核 closing） */
+  monthlyCheck: (params?: Record<string, any>) => get<any>('/closing/monthly-check', params),
+  /** AU-08 年度归档 */
+  archives: () => get<any>('/reports/archives'),
+  generateArchive: (fiscalYear: number) => post<any>('/reports/archives', { fiscalYear }),
+  downloadArchive: (id: string, filename?: string) => download(`/reports/archives/${id}/download`, undefined, filename || `archive_${id}.zip`),
+  importArchivePreview: (file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return post<any>('/reports/archives/import-preview', form, { headers: { 'Content-Type': 'multipart/form-data' } })
+  },
 }
 
 // ============ 插件市场 ============
@@ -592,14 +841,22 @@ export interface RemoteMarketStatus {
   error?: string
 }
 
+/** 远程插件安装超时：与后端 DOWNLOAD_TIMEOUT_MS（10 分钟）保持一致，避免大包被 30s 全局超时中断 */
+const REMOTE_INSTALL_TIMEOUT_MS = 600_000
+
 export const pluginApi = {
   installed: () => get<InstalledPlugin[]>('/plugins'),
   manifests: () => get<PluginManifest[]>('/plugins/manifests'),
   detail: (id: string) => get<{ manifest: PluginManifest; installed: boolean; enabled: boolean }>(`/plugins/${id}`),
   remoteStatus: () => get<RemoteMarketStatus>('/market/remote/status'),
   remoteCatalog: () => get<RemoteMarketCatalog>('/market/remote/catalog'),
+  // 插件包可达上百 MB，下载+解包远超全局 30s 超时；与后端 DOWNLOAD_TIMEOUT_MS（10 分钟）对齐
   remoteInstall: (id: string, licenseKey?: string) =>
-    post<PluginActionResult>(`/market/remote/plugins/${id}/install`, licenseKey ? { licenseKey } : {}),
+    post<PluginActionResult>(
+      `/market/remote/plugins/${id}/install`,
+      licenseKey ? { licenseKey } : {},
+      { timeout: REMOTE_INSTALL_TIMEOUT_MS },
+    ),
   enable: (id: string) => post<PluginActionResult>(`/plugins/${id}/enable`),
   disable: (id: string) => post<PluginActionResult>(`/plugins/${id}/disable`),
   uninstall: (id: string, keepData = true) =>

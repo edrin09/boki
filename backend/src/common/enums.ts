@@ -20,7 +20,8 @@ export enum BalanceDirection {
 /** 凭证状态 */
 export enum VoucherStatus {
   DRAFT = 'draft', // 草稿（未审核）
-  APPROVED = 'approved', // 已审核
+  APPROVED = 'approved', // 已审核（待记账，不进账簿）
+  POSTED = 'posted', // 已入账（过账后进入账簿）
   CANCELLED = 'cancelled', // 已作废
 }
 
@@ -32,6 +33,8 @@ export enum VoucherWord {
   CASH = '现', // 现金
   BANK = '银', // 银行
   TRANSFER = '转', // 转账
+  RECEIPT = '收', // 收款凭证（CB-07：资金单据收款/其他收入）
+  PAYMENT = '付', // 付款凭证（CB-07：资金单据付款/费用报销）
 }
 
 /** 往来单位类型 */
@@ -184,6 +187,11 @@ export enum ReceiptType {
   PAYROLL = 'payroll', // 工资表/工资单
   BANK_STATEMENT = 'bank_statement', // 银行对账单/流水/回单
   EXPENSE_CLAIM = 'expense_claim', // 报销单
+  TAX_PAYMENT = 'tax_payment', // 完税凭证
+  DEPRECIATION = 'depreciation', // 折旧计提表
+  COST_SHEET = 'cost_sheet', // 成本计算表
+  INVENTORY_COUNT = 'inventory_count', // 存货盘点表
+  CONTRACT = 'contract', // 合同/协议
   UNKNOWN = 'unknown', // 未识别
 }
 
@@ -209,6 +217,14 @@ export enum VoucherSource {
   EMPLOYEE_SETTLEMENT = 'employee_settlement',
   /** 期末结转损益（内核 closing 模块生成） */
   CLOSING = 'closing',
+  /** 票据/语音凭证（voice 插件票据生成草稿凭证） */
+  RECEIPT = 'receipt',
+  /** 附加税计提凭证（内核 tax 模块生成） */
+  TAX_SURCHARGE = 'tax_surcharge',
+  /** 税款缴纳凭证（内核 tax 模块按底稿/完税凭证生成） */
+  TAX_PAYMENT = 'tax_payment',
+  /** 社保/公积金/个税缴纳凭证（HR 插件生成） */
+  SOCIAL_PAYMENT = 'social_payment',
 }
 
 /** 会计期间状态 */
@@ -237,6 +253,14 @@ export enum InitialBalanceSource {
   MANUAL = 'manual',
   /** 上年度年末自动结转 */
   CARRIED_FORWARD = 'carried_forward',
+}
+
+/** 数据范围（角色级）：数据库保留四档，本批仅开放 all/department */
+export enum DataScopeMode {
+  ALL = 'all',
+  DEPARTMENT = 'department',
+  PROJECT = 'project',
+  SELF = 'self',
 }
 
 /** 系统参数键 */

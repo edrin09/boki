@@ -9,7 +9,7 @@
 ## 硬约束
 1. Node 必须用 24.4.1：`C:\Users\yuepeng\AppData\Local\Author Software\nvm\installs\v24.4.1\node.exe`（PATH 上的 node 22 跑 better-sqlite3/sharp 会 ABI 报错）。本机 curl 自测加 `--noproxy '*'`。
 2. 构建用 `--emptyOutDir false`、`backend/nest-cli.json` 的 `deleteOutDir` 保持 `false`，避免安全策略中断清目录。内核重编译用 `tsc -p backend/tsconfig.json --incremental false`。
-3. 插件唯一来源是远程市场：客户端不随包任何插件、无本地插件目录，缺 `PLUGIN_MARKET_URL`/`PLUGIN_MARKET_PUBLIC_KEYS` 一律报错，不加兜底。
+3. 插件来源：官方基础功能插件集（iam/multi-company/banks）随安装包内置并写入初始 state.json，启动即生效（仍须验签）；其余插件唯一来源为远程市场，缺 `PLUGIN_MARKET_URL`/`PLUGIN_MARKET_PUBLIC_KEYS` 一律报错（内置插件已验签的除外），不加本地目录兜底。
 4. 插件包禁止 import 内核组件（会把 AppLayout 等拖进产物）；同一模块类不得在两个父模块重复导入。
 5. 数据访问走实体/仓库；改表结构与线上对齐。**恢复主库必须走 `backend/src/vault/pending-restore.ts` 的启动期换文件链路**，运行期不得直接 copy 覆盖主库（WAL 残留会导致库损坏）；恢复前安全备份用 `createBackupSnapshot`（VACUUM INTO）。
 6. 没有明说：提交代码，不进行提交代码

@@ -1,5 +1,14 @@
 import { defineStore } from 'pinia'
-import { authApi, clearToken, getToken, setToken, type CompanyBrief } from '@/api'
+import {
+  authApi,
+  clearRefreshToken,
+  clearToken,
+  getRefreshToken,
+  getToken,
+  setRefreshToken,
+  setToken,
+  type CompanyBrief,
+} from '@/api'
 
 export interface UserProfile {
   id: string
@@ -17,12 +26,19 @@ export interface UserProfile {
   company?: CompanyBrief | null
   /** 可管理的公司列表 */
   companies?: CompanyBrief[]
+  /** IC-07：是否需强制修改密码 */
+  mustChangePassword?: boolean
+  /** SE-04：是否已启用两步验证（TOTP） */
+  totpEnabled?: boolean
 }
 
 export const useUserStore = defineStore('user', {
   state: () => ({
     token: getToken() ?? '',
+    refreshToken: getRefreshToken() ?? '',
     profile: null as UserProfile | null,
+    /** SE-04：当前账号是否已启用 TOTP（与 profile 同步，登录挑战阶段不变） */
+    totpEnabled: false,
     loading: false,
     switching: false,
   }),
@@ -61,6 +77,20 @@ export const useUserStore = defineStore('user', {
       this.loading = true
       try {
         const res = await authApi.login({ username, password })
+        // SE-04：需要两步验证时不写入任何令牌/档案，由登录页调用 verifyTotpLogin
+        if (res?.requireTotp) return res
+        this.applyResult(res)
+        return res
+      } finally {
+        this.loading = false
+      }
+    },
+
+    /** SE-04：完成两步验证登录，成功后落盘业务令牌 */
+    async verifyTotpLogin(totpToken: string, code: string) {
+      this.loading = true
+      try {
+        const res = await authApi.verifyTotpLogin({ totpToken, code })
         this.applyResult(res)
         return res
       } finally {
@@ -73,6 +103,7 @@ export const useUserStore = defineStore('user', {
       if (!this.token) return null
       const res = await authApi.profile()
       this.profile = res
+      this.totpEnabled = !!res?.totpEnabled
       return res
     },
 
@@ -97,19 +128,29 @@ export const useUserStore = defineStore('user', {
     /** 应用登录/切换公司的返回结果 */
     applyResult(res: {
       accessToken: string
+      refreshToken?: string
+      mustChangePassword?: boolean
       user: any
       company: CompanyBrief | null
       companies: CompanyBrief[]
     }) {
       this.token = res.accessToken
       setToken(res.accessToken)
+      // SE-07：仅在返回新 refreshToken 时更新（switch-company 保留原 refreshToken）
+      if (res.refreshToken) {
+        this.refreshToken = res.refreshToken
+        setRefreshToken(res.refreshToken)
+      }
       this.profile = {
         ...(this.profile ?? {}),
         ...res.user,
+        mustChangePassword:
+          res.mustChangePassword ?? res.user?.mustChangePassword ?? false,
         companyId: res.company?.id ?? null,
         company: res.company,
         companies: res.companies ?? [],
       }
+      this.totpEnabled = !!res.user?.totpEnabled
     },
 
     async logout() {
@@ -123,9 +164,12 @@ export const useUserStore = defineStore('user', {
 
     reset() {
       this.token = ''
+      this.refreshToken = ''
       this.profile = null
+      this.totpEnabled = false
       this.switching = false
       clearToken()
+      clearRefreshToken()
     },
 
     async changePassword(oldPassword: string, newPassword: string) {

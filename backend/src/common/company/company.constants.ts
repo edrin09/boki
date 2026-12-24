@@ -13,3 +13,12 @@ export const DEFAULT_SMALL_SCALE_VAT_RATE = 3
  * 低于该值一律留给人工确认：错账要靠冲销才能修，宁可多问一句。
  */
 export const DEFAULT_AUTO_POST_THRESHOLD = 0.8
+
+/**
+ * 单人账套默认允许「制单人自审」。
+ *
+ * 两人及以上协作的账套应由管理员在「设置-公司信息」关闭该开关：
+ * 关闭后 approve() 硬拒绝 voucher.createdBy === operator.id，
+ * 制单权与审核权才算真正分离（内控要求）。
+ */
+export const DEFAULT_ALLOW_SELF_APPROVAL = 1

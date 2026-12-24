@@ -15,6 +15,7 @@ import { PartnersService } from './partners.service'
 import { CreatePartnerDto, UpdatePartnerDto, BatchCreatePartnerDto } from './dto/partner.dto'
 import { PaginationQueryDto } from '../../common/dto/pagination.dto'
 import { RequirePermissions } from '../../common/decorators/permissions.decorator'
+import { Authenticated } from '../../common/decorators/authenticated.decorator'
 import { Operation } from '../../common/decorators/operation.decorator'
 
 @Controller('partners')
@@ -29,6 +30,7 @@ export class PartnersController {
   }
 
   @Get('options')
+  @Authenticated()
   @Operation('查询往来单位下拉选项')
   options(@Query('type') type?: string) {
     return this.partnersService.findOptions(type)

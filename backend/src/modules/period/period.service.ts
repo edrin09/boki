@@ -7,6 +7,7 @@ import { CompanyScopedRepository } from '../../common/company/company.repository
 import { InjectCompanyRepo } from '../../common/company/company-repo.decorator'
 import { requireCompanyId } from '../../common/company/company-context'
 import { currentPeriod, periodToYear } from '../../common/utils/date.util'
+import { InitialBalanceService } from '../initial-balance/initial-balance.service'
 import type { CurrentUser } from '../../common/interfaces/jwt-payload.interface'
 
 export interface PeriodVo {
@@ -39,6 +40,7 @@ export class PeriodService {
   constructor(
     @InjectCompanyRepo(Period) private readonly periodRepo: CompanyScopedRepository<Period>,
     @InjectCompanyRepo(Voucher) private readonly voucherRepo: CompanyScopedRepository<Voucher>,
+    private readonly initialBalanceService: InitialBalanceService,
   ) {}
 
   /** 期间号 YYYYMM → { year, month } */
@@ -177,7 +179,14 @@ export class PeriodService {
     row.reopenedByName = null
     row.reopenedAt = null
     row.reopenReason = null
-    return repo.save(row)
+    const saved = await repo.save(row)
+
+    // IB-02：首次结账即锁死该年度期初余额。
+    // 期初是整年所有报表的基准，一旦开始结账就不允许再被悄悄改动；
+    // 确需修改走「解锁期初余额」（带原因 + 审计）。重复结账同一年度是幂等的：
+    // 全部行已是 locked=1，update 影响行数不变，不会覆盖首次锁定的时间。
+    await this.initialBalanceService.lockYear(year, operator)
+    return saved
   }
 
   /** 反结账：清空结账信息并记录反结账人/原因（CL-11 要求原因） */

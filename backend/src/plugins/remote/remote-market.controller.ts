@@ -18,6 +18,7 @@ import {
 } from '@nestjs/common'
 import { RemoteMarketService } from './remote-market.service'
 import { RequirePermissions } from '../../common/decorators/permissions.decorator'
+import { Authenticated } from '../../common/decorators/authenticated.decorator'
 import { Operation } from '../../common/decorators/operation.decorator'
 
 interface InstallRemoteBody {
@@ -30,12 +31,14 @@ export class RemoteMarketController {
   constructor(private readonly remote: RemoteMarketService) {}
 
   @Get('status')
+  @Authenticated()
   @Operation('查询远程插件市场状态')
   status() {
     return this.remote.status()
   }
 
   @Get('catalog')
+  @Authenticated()
   @Operation('查询远程插件市场目录（验签索引 + 已安装状态合并）')
   async catalog() {
     return this.remote.remoteCatalog()

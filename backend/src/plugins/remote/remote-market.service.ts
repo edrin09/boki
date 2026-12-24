@@ -155,7 +155,12 @@ export class RemoteMarketService implements OnModuleInit {
       )
     }
 
-    const res = await request(`${this.baseUrl}/v1/index`)
+    let res: Response
+    try {
+      res = await request(`${this.baseUrl}/v1/index`)
+    } catch (error) {
+      throw new ServiceUnavailableException(`插件市场不可达：${asMessage(error)}`)
+    }
     if (res.status !== 200) {
       throw new ServiceUnavailableException(`拉取插件市场索引失败：HTTP ${res.status}`)
     }

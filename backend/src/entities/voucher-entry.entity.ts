@@ -2,6 +2,20 @@ import { Column, Entity, Index } from 'typeorm'
 import { BaseEntity } from './base.entity'
 import { decimalTransformer } from '../common/transformers/decimal.transformer'
 
+const nullableTaxRateTransformer = {
+  to: (value?: number | string | null) => {
+    if (value === undefined) return undefined
+    if (value === null || value === '') return null
+    const num = typeof value === 'string' ? parseFloat(value) : value
+    return Number.isFinite(num) ? Math.round(num * 10000) / 10000 : null
+  },
+  from: (value?: string | number | null) => {
+    if (value === null || value === undefined || value === '') return null
+    const num = typeof value === 'string' ? parseFloat(value) : value
+    return Number.isFinite(num) ? Math.round(num * 10000) / 10000 : null
+  },
+}
+
 /**
  * 凭证分录（明细行）
  * 说明：与凭证的关联使用显式的 voucher_id 外键列，不使用 ORM 关联装饰器，
@@ -53,4 +67,13 @@ export class VoucherEntry extends BaseEntity {
 
   @Column({ type: 'int', default: 0, comment: '行号' })
   sort: number
+
+  @Column({ name: 'tax_rate', type: 'decimal', precision: 8, scale: 4, nullable: true, transformer: nullableTaxRateTransformer, comment: '价税分离税率（%）' })
+  taxRate: number | null
+
+  @Column({ name: 'tax_amount', type: 'decimal', precision: 18, scale: 2, default: 0, transformer: decimalTransformer, comment: '税额' })
+  taxAmount: number
+
+  @Column({ name: 'tax_base', type: 'decimal', precision: 18, scale: 2, default: 0, transformer: decimalTransformer, comment: '不含税金额（计税基础）' })
+  taxBase: number
 }

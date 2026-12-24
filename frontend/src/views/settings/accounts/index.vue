@@ -31,6 +31,17 @@
         </el-button>
       </div>
 
+      <el-alert
+        v-if="basicStore.requiredError"
+        type="error"
+        show-icon
+        :closable="false"
+        class="mb12"
+        :title="basicStore.requiredError"
+      >
+        <el-button size="small" type="danger" plain @click="load">重试加载</el-button>
+      </el-alert>
+
       <el-table
         :key="tableKey"
         v-loading="loading"
@@ -41,7 +52,15 @@
         empty-text="暂无科目"
       >
         <el-table-column prop="code" label="科目编码" width="110" />
-        <el-table-column prop="name" label="科目名称" min-width="200" />
+        <el-table-column label="科目名称" min-width="200">
+          <template #default="{ row }">
+            <span>{{ row.name }}</span>
+            <!-- AC-07：系统预置科目可停用不可删 -->
+            <el-tag v-if="row.isSystem" size="small" type="info" effect="plain" class="system-tag">
+              系统预置
+            </el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="科目类别" width="110">
           <template #default="{ row }">
             <el-tag :type="CATEGORY_TAG_TYPE[row.category]" size="small">
@@ -140,10 +159,18 @@
 
         <el-form-item label="辅助核算">
           <el-checkbox-group v-model="form.auxiliaryTypes">
-            <el-checkbox value="partner">往来单位</el-checkbox>
-            <el-checkbox value="department">部门</el-checkbox>
-            <el-checkbox value="project">项目</el-checkbox>
-            <el-checkbox value="employee">员工</el-checkbox>
+            <el-checkbox
+              v-for="d in basicStore.auxDimensions"
+              :key="d.code"
+              :value="d.code"
+              :disabled="!!basicStore.dimensionDisabled(d.code)"
+            >
+              {{ d.name }}
+              <span v-if="basicStore.dimensionDisabled(d.code)" class="text-muted">
+                （{{ basicStore.dimensionDisabled(d.code) }}）
+              </span>
+            </el-checkbox>
+            <span v-if="!basicStore.auxDimensions.length" class="text-muted">暂无可用辅助核算维度</span>
           </el-checkbox-group>
           <div class="form-tip">勾选后，录入该科目分录时必须指定对应的辅助核算对象</div>
         </el-form-item>
@@ -216,6 +243,8 @@ interface AccountRow {
   isBank?: boolean
   sort?: number
   remark?: string | null
+  /** 系统预置科目：可停用不可删除（AC-07） */
+  isSystem?: boolean
   children?: AccountRow[]
 }
 
@@ -248,15 +277,9 @@ const initialForm = {
 
 const form = reactive({ ...initialForm })
 
-const AUX_LABELS: Record<string, string> = {
-  partner: '往来单位',
-  department: '部门',
-  project: '项目',
-  employee: '员工',
-}
-
 function auxLabels(list: string[] | null): string[] {
-  return (list ?? []).map((t) => AUX_LABELS[t] ?? t)
+  const names = new Map(basicStore.auxDimensions.map((d) => [d.code, d.name]))
+  return (list ?? []).map((t) => names.get(t) ?? t)
 }
 
 async function load() {
@@ -268,7 +291,7 @@ async function load() {
       status: status.value === '' ? undefined : status.value,
     })
     treeSelectData.value = JSON.parse(JSON.stringify(tree.value))
-    await basicStore.refresh('accounts')
+    await Promise.all([basicStore.refresh('accounts'), basicStore.loadAuxDimensions(true)])
   } finally {
     loading.value = false
   }
@@ -322,6 +345,11 @@ async function onToggleStatus(row: AccountRow) {
 }
 
 async function onRemove(row: AccountRow) {
+  // 后端 remove() 同样会拒绝，这里提前拦住，避免用户白点一次确认框
+  if (row.isSystem) {
+    ElMessage.warning(`科目「${row.name}」是系统预置科目，可停用不可删除`)
+    return
+  }
   if (!(await confirmDelete(`科目「${row.name}」`))) return
   try {
     await accountApi.remove(row.id)
@@ -398,6 +426,10 @@ onMounted(load)
   margin-right: 4px;
 }
 
+.system-tag {
+  margin-left: 6px;
+}
+
 .text-muted {
   color: #9ca3af;
 }
@@ -407,5 +439,9 @@ onMounted(load)
   color: var(--app-text-secondary);
   line-height: 1.6;
   margin-top: 2px;
+}
+
+.mb12 {
+  margin-bottom: 12px;
 }
 </style>

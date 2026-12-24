@@ -27,8 +27,13 @@ export class ClassifyRule extends BaseEntity {
   @Column({ length: 20, default: 'expense', comment: '凭证模板类型：expense/income' })
   kind: string
 
+  /** 目标科目ID（稳定主键，优先于编码；旧数据/未匹配时为 NULL，回退 target_account_code） */
+  @Index('idx_classify_rule_target_account')
+  @Column({ name: 'target_account_id', type: 'varchar', length: 36, nullable: true, comment: '目标科目ID' })
+  targetAccountId: string | null
+
   @Index('uk_classify_rule_account')
-  @Column({ name: 'target_account_code', length: 20, comment: '目标科目编码' })
+  @Column({ name: 'target_account_code', length: 20, comment: '目标科目编码（冗余/兼容旧数据）' })
   targetAccountCode: string
 
   @Column({ name: 'target_account_name', length: 100, nullable: true, comment: '目标科目名称（冗余）' })

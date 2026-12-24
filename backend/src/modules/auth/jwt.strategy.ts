@@ -3,10 +3,11 @@ import { PassportStrategy } from '@nestjs/passport'
 import { ExtractJwt, Strategy } from 'passport-jwt'
 import type { CurrentUser, JwtPayload } from '../../common/interfaces/jwt-payload.interface'
 import { getJwtSecret } from '../../config/jwt.config'
+import { AuthIdentityService } from './auth-identity.service'
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
-  constructor() {
+  constructor(private readonly authIdentity: AuthIdentityService) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
@@ -22,7 +23,7 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
    * 令牌归属校验退化成 `undefined === undefined`，任何人都能替别人确认指令。
    * 这里显式由 `sub` 派生 `id`，`sub` 原样保留（建账等入口仍在用它）。
    */
-  validate(payload: JwtPayload): CurrentUser {
-    return { ...payload, id: payload.sub }
+  async validate(payload: JwtPayload): Promise<CurrentUser> {
+    return this.authIdentity.resolve(payload)
   }
 }

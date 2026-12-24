@@ -8,8 +8,17 @@ export interface SeedAccountNode {
   isCash?: boolean
   isBank?: boolean
   sort?: number
+  /**
+   * 科目备注。预置明细科目统一写「可停用不可删」——
+   * 这些编码被报表、结账、税务申报按编码取值，删掉会让报表口径断链，
+   * 业务上不需要时只能停用。
+   */
+  remark?: string
   children?: SeedAccountNode[]
 }
+
+/** 预置明细科目备注：可停用不可删 */
+export const KEEP = '可停用不可删'
 
 const D = BalanceDirection.DEBIT
 const C = BalanceDirection.CREDIT
@@ -92,9 +101,14 @@ export const ACCOUNT_SEED: SeedAccountNode[] = [
     children: [
       // 负债类明细科目余额方向必须为贷方：早期版本误写成借方，
       // 会让「应付职工薪酬」在科目余额表里显示成借方余额
-      { code: '2211.01', name: '工资', direction: C, sort: 1 },
-      { code: '2211.02', name: '社会保险费', direction: C, sort: 2 },
-      { code: '2211.03', name: '住房公积金', direction: C, sort: 3 },
+      { code: '2211.01', name: '工资', direction: C, sort: 1, remark: KEEP },
+      { code: '2211.02', name: '社会保险费', direction: C, sort: 2, remark: KEEP },
+      { code: '2211.03', name: '住房公积金', direction: C, sort: 3, remark: KEEP },
+      // AC-07：按《企业会计准则第 9 号——职工薪酬》补齐明细。
+      // 工会经费/职工教育经费有税前扣除限额，必须单列才能做纳税调整。
+      { code: '2211.04', name: '工会经费', direction: C, sort: 4, remark: KEEP },
+      { code: '2211.05', name: '职工福利费', direction: C, sort: 5, remark: KEEP },
+      { code: '2211.06', name: '职工教育经费', direction: C, sort: 6, remark: KEEP },
     ],
   },
   {
@@ -103,12 +117,32 @@ export const ACCOUNT_SEED: SeedAccountNode[] = [
     direction: C,
     sort: 14,
     children: [
-      { code: '2221.01', name: '应交增值税', direction: C, sort: 1 },
-      { code: '2221.02', name: '未交增值税', direction: C, sort: 2 },
-      { code: '2221.03', name: '应交企业所得税', direction: C, sort: 3 },
-      { code: '2221.04', name: '应交个人所得税', direction: C, sort: 4 },
-      { code: '2221.05', name: '应交城市维护建设税', direction: C, sort: 5 },
-      { code: '2221.06', name: '应交教育费附加', direction: C, sort: 6 },
+      {
+        // 应交增值税按财会〔2016〕22 号设专栏：月末「转出未交增值税」结平本明细，
+        // 各专栏余额即为申报表附列资料（一）（二）的取数来源，缺专栏无法出申报表。
+        code: '2221.01',
+        name: '应交增值税',
+        direction: C,
+        sort: 1,
+        children: [
+          { code: '2221.01.01', name: '进项税额', direction: C, sort: 1, remark: KEEP },
+          { code: '2221.01.02', name: '销项税额', direction: C, sort: 2, remark: KEEP },
+          { code: '2221.01.03', name: '进项税额转出', direction: C, sort: 3, remark: KEEP },
+          { code: '2221.01.04', name: '已交税金', direction: C, sort: 4, remark: KEEP },
+          { code: '2221.01.05', name: '减免税款', direction: C, sort: 5, remark: KEEP },
+          { code: '2221.01.06', name: '出口抵减内销产品应纳税额', direction: C, sort: 6, remark: KEEP },
+          { code: '2221.01.07', name: '转出未交增值税', direction: C, sort: 7, remark: KEEP },
+          { code: '2221.01.08', name: '转出多交增值税', direction: C, sort: 8, remark: KEEP },
+        ],
+      },
+      { code: '2221.02', name: '未交增值税', direction: C, sort: 2, remark: KEEP },
+      { code: '2221.03', name: '应交企业所得税', direction: C, sort: 3, remark: KEEP },
+      { code: '2221.04', name: '应交个人所得税', direction: C, sort: 4, remark: KEEP },
+      { code: '2221.05', name: '应交城市维护建设税', direction: C, sort: 5, remark: KEEP },
+      { code: '2221.06', name: '应交教育费附加', direction: C, sort: 6, remark: KEEP },
+      // 地方教育附加（2%）与教育费附加（3%）税率不同，必须分列才能算准
+      { code: '2221.07', name: '应交地方教育附加', direction: C, sort: 7, remark: KEEP },
+      { code: '2221.08', name: '应交印花税', direction: C, sort: 8, remark: KEEP },
     ],
   },
   { code: '2231', name: '应付利息', direction: C, sort: 15 },
@@ -176,6 +210,13 @@ export const ACCOUNT_SEED: SeedAccountNode[] = [
     auxiliaryTypes: [AuxiliaryType.DEPARTMENT],
     sort: 10,
   },
+  {
+    code: '4002',
+    name: '劳务成本',
+    direction: D,
+    auxiliaryTypes: [AuxiliaryType.PROJECT],
+    sort: 5,
+  },
 
   // ==================== 损益 ====================
   {
@@ -193,15 +234,17 @@ export const ACCOUNT_SEED: SeedAccountNode[] = [
     sort: 2,
   },
   { code: '6111', name: '投资收益', direction: C, sort: 3 },
-  { code: '6201', name: '营业外收入', direction: C, sort: 4 },
-  { code: '6301', name: '税金及附加', direction: D, sort: 5 },
-  { code: '6401', name: '营业成本', direction: D, sort: 6 },
+  { code: '6115', name: '资产处置损益', direction: C, sort: 4 },
+  { code: '6117', name: '其他收益', direction: C, sort: 5 },
+  { code: '6201', name: '营业外收入', direction: C, sort: 6 },
+  { code: '6301', name: '税金及附加', direction: D, sort: 7 },
+  { code: '6401', name: '营业成本', direction: D, sort: 8 },
   {
     code: '6601',
     name: '销售费用',
     direction: D,
     auxiliaryTypes: [AuxiliaryType.DEPARTMENT],
-    sort: 7,
+    sort: 9,
   },
   {
     // 管理费用为公司通用费用，不强制按部门辅助核算：
@@ -209,29 +252,34 @@ export const ACCOUNT_SEED: SeedAccountNode[] = [
     code: '6602',
     name: '管理费用',
     direction: D,
-    sort: 8,
+    sort: 10,
   },
   {
     code: '6603',
     name: '研发费用',
     direction: D,
     auxiliaryTypes: [AuxiliaryType.DEPARTMENT],
-    sort: 9,
+    sort: 11,
   },
   {
     code: '6701',
     name: '财务费用',
     direction: D,
-    sort: 10,
+    sort: 12,
     children: [
-      { code: '6701.01', name: '利息支出', direction: D, sort: 1 },
-      { code: '6701.02', name: '利息收入', direction: C, sort: 2 },
-      { code: '6701.03', name: '手续费', direction: D, sort: 3 },
+      { code: '6701.01', name: '利息支出', direction: D, sort: 1, remark: KEEP },
+      { code: '6701.02', name: '利息收入', direction: C, sort: 2, remark: KEEP },
+      { code: '6701.03', name: '手续费', direction: D, sort: 3, remark: KEEP },
     ],
   },
-  { code: '6801', name: '营业外支出', direction: D, sort: 11 },
-  { code: '6901', name: '所得税费用', direction: D, sort: 12 },
+  { code: '6702', name: '信用减值损失', direction: D, sort: 13 },
+  { code: '6703', name: '资产减值损失', direction: D, sort: 14 },
+  { code: '6801', name: '营业外支出', direction: D, sort: 15 },
+  { code: '6901', name: '所得税费用', direction: D, sort: 16 },
 ]
+
+/** 新准则补充的一级科目编码（旧库升级迁移时补齐） */
+export const NEW_STANDARD_ACCOUNT_CODES = ['4002', '6115', '6117', '6702', '6703'] as const
 
 /** 科目类别中文名（用于 fullName 与报表分组） */
 export const CATEGORY_LABELS: Record<string, string> = {

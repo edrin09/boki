@@ -22,4 +22,8 @@ export class UserCompany extends BaseEntity {
 
   @Column({ type: 'int', default: 1, comment: '状态：1 有效 0 已移除' })
   status: number
+
+  /** IC-10：用户在该账套内绑定的部门（部门数据范围取此值；为空则部门档 fail-closed） */
+  @Column({ name: 'department_id', type: 'varchar', length: 36, nullable: true, comment: '当前账套绑定的部门ID' })
+  departmentId: string | null
 }

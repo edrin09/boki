@@ -19,6 +19,12 @@ export interface PluginManifest {
   dependencies?: Record<string, string>
   /** 软依赖：仅用到对方的数据表或接口，缺了只是相关功能降级；不参与拦截与隐藏 */
   optionalDependencies?: Record<string, string>
+  /**
+   * 共享运行时依赖：key 为运行时插件 id（如 ai-runtime），value 为语义化版本范围。
+   * 运行时提供者必须已安装、已启用且版本满足范围，并在消费者之前加载；
+   * 不满足时拒绝加载该插件（错误信息包含「需要 peerRuntime <id> <范围>，实际 <版本>」）。
+   */
+  peerRuntime?: Record<string, string>
   permissions?: string[]
   contributes?: {
     server?: string

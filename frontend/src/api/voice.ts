@@ -47,7 +47,7 @@ export const voiceApi = {  status: () => get<{ ready: boolean; modelDir: string;
 }
 
 /**
- * 原始票据文件地址（凭证列表「查看原始票据」用）。
+ * 票据原文件地址（凭证列表「单据预览」在无附件映射时兜底用）。
  *
  * 票据能力已并入语音助手（/voice/records），不再有独立的 /receipts 路由；
  * 需以 responseType=blob 拉取（带鉴权）。

@@ -37,7 +37,9 @@ export const migration20261215P2Period: MigrationScript = {
     await ctx.execute(
       "UPDATE fin_account SET is_controlled = 1, control_role = 'undistributed_profit' WHERE code = '3103.01'",
     )
-    // AC-07：种子科目标记为系统预置，可停用不可删
-    await ctx.execute('UPDATE fin_account SET is_system = 1')
+    // AC-07：种子科目标记为系统预置，可停用不可删。
+    // 只认种子里写了「可停用不可删」备注的那些明细科目（2211.x / 2221.x / 6701.x），
+    // 不能整表置 1，否则用户自建的科目也会被锁成「不可删除」。
+    await ctx.execute("UPDATE fin_account SET is_system = 1 WHERE remark = '可停用不可删'")
   },
 }

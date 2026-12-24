@@ -114,6 +114,19 @@ export class InitialBalance extends BaseEntity {
   @Column({ name: 'generated_by', type: 'varchar', length: 36, nullable: true, comment: '系统生成人ID' })
   generatedBy: string | null
 
+  /**
+   * 期初锁定（IB-02）：首次结账后自动置 1，此后期初余额只读，
+   * 需管理员用「解锁期初余额」显式解锁并留审计。
+   */
+  @Column({ name: 'locked', type: 'boolean', default: false, comment: '是否已锁定期初' })
+  locked: boolean
+
+  @Column({ name: 'locked_at', type: 'datetime', nullable: true, comment: '锁定时间' })
+  lockedAt: Date | null
+
+  @Column({ name: 'locked_by', type: 'varchar', length: 36, nullable: true, comment: '锁定期初操作人ID' })
+  lockedBy: string | null
+
   @Column({ length: 200, nullable: true })
   remark: string | null
 }

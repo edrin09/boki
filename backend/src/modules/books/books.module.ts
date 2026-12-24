@@ -7,8 +7,10 @@ import { InitialBalance } from '../../entities/initial-balance.entity'
 import { Partner } from '../../entities/partner.entity'
 import { Department } from '../../entities/department.entity'
 import { Project } from '../../entities/project.entity'
+import { Company } from '../../entities/company.entity'
 import { BooksService } from './books.service'
 import { BooksController } from './books.controller'
+import { BusinessPdfService } from '../../common/pdf/business-pdf.service'
 
 @Module({
   imports: [
@@ -20,10 +22,11 @@ import { BooksController } from './books.controller'
       Partner,
       Department,
       Project,
+      Company,
     ]),
   ],
   controllers: [BooksController],
-  providers: [BooksService],
+  providers: [BooksService, BusinessPdfService],
   exports: [BooksService],
 })
 export class BooksModule {}

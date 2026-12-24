@@ -96,6 +96,7 @@ desktop/*
 !desktop/package.json
 !desktop/package-lock.json
 !desktop/installer-hooks.nsh
+!desktop/installer-repair-data-permissions.ps1
 # WebView2 轻壳源码与 NSIS 安装脚本
 !desktop/shell/
 !desktop/installer.nsi

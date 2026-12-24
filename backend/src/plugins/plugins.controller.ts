@@ -15,6 +15,7 @@ import * as path from 'node:path'
 import { PluginsService } from './plugins.service'
 import { pluginsRootDir } from './plugin.paths'
 import { Public } from '../common/decorators/public.decorator'
+import { Authenticated } from '../common/decorators/authenticated.decorator'
 import { RequirePermissions } from '../common/decorators/permissions.decorator'
 import { Operation } from '../common/decorators/operation.decorator'
 import { SkipWrap } from '../common/decorators/skip-wrap.decorator'
@@ -24,18 +25,21 @@ export class PluginsController {
   constructor(private readonly service: PluginsService) {}
 
   @Get()
+  @Authenticated()
   @Operation('查询已安装插件')
   installed() {
     return this.service.installed()
   }
 
   @Get('manifests')
+  @Authenticated()
   @Operation('查询已启用插件清单')
   manifests() {
     return this.service.enabledManifests()
   }
 
   @Get(':id')
+  @Authenticated()
   @Operation('查询插件详情')
   detail(@Param('id') id: string) {
     return this.service.detail(id)

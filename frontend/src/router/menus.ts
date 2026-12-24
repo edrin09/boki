@@ -68,7 +68,12 @@ export const MENUS: MenuNode[] = [
       { title: '明细账', path: '/books/sub-ledger', permission: 'books:sub-ledger' },
       { title: '科目余额表', path: '/books/balance', permission: 'books:balance' },
       { title: '试算平衡表', path: '/books/trial-balance', permission: 'books:trial-balance' },
+      { title: '科目汇总表', path: '/books/account-summary', permission: 'books:trial-balance' },
+      { title: '凭证汇总表', path: '/books/voucher-summary', permission: 'books:trial-balance' },
+      { title: '辅助核算余额表', path: '/books/aux-balance', permission: 'books:balance' },
+      { title: '年初数比对', path: '/books/year-begin-compare', permission: 'books:balance' },
       { title: '期末结转', path: '/books/closing', permission: 'books:closing' },
+      { title: '税务管理', path: '/books/tax', permission: 'books:closing' },
     ],
   },
   {
@@ -83,7 +88,13 @@ export const MENUS: MenuNode[] = [
     icon: 'DataAnalysis',
     group: 'reports',
     permission: 'reports',
-    children: [],
+    children: [
+      { title: '资产负债表', path: '/reports/balance-sheet', permission: 'reports:balance-sheet' },
+      { title: '利润表', path: '/reports/profit-loss', permission: 'reports:profit-loss' },
+      { title: '现金流量表', path: '/reports/cash-flow', permission: 'reports:cash-flow' },
+      { title: '月度结账检查', path: '/reports/monthly-check', permission: 'reports:monthly-close' },
+      { title: '年度归档', path: '/reports/archive', permission: 'reports:balance-sheet' },
+    ],
   },
   {
     title: '基础资料',
@@ -179,17 +190,16 @@ export function filterMenus(menus: MenuNode[], permissions: string[]): MenuNode[
   const result: MenuNode[] = []
 
   for (const menu of menus) {
-    if (menu.permission && !permissions.includes(menu.permission)) continue
-
     if (menu.children?.length) {
-      const children = menu.children.filter(
-        (child) => !child.permission || permissions.includes(child.permission),
-      )
+      // 先过滤子菜单：还有可见子项就保留分组，分组 permission 不整组否决
+      const children = filterMenus(menu.children, permissions)
       if (children.length === 0) continue
       result.push({ ...menu, children })
-    } else if (menu.path) {
-      result.push(menu)
+      continue
     }
+
+    if (menu.permission && !permissions.includes(menu.permission)) continue
+    if (menu.path) result.push(menu)
   }
 
   return result

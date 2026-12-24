@@ -5,6 +5,8 @@ import { Logger, ValidationPipe } from '@nestjs/common'
 import { NestFactory, Reflector } from '@nestjs/core'
 import type { NestExpressApplication } from '@nestjs/platform-express'
 import type { NextFunction, Request, Response } from 'express'
+import helmet from 'helmet'
+import { DataSource } from 'typeorm'
 import { AppModule } from './modules/app.module'
 import { loadPluginRuntime } from './plugins/plugin.loader'
 import { clearSyncRequired } from './plugins/plugin.state'
@@ -34,9 +36,34 @@ import { isPlaintextDatabase } from './vault/vault-backup'
 import { applyPendingRestore } from './vault/pending-restore'
 import { processStartedAt, registerRestartableApp } from './vault/self-restart'
 import { encryptLegacyAttachments } from './vault/vault-attachments'
+import { User } from './entities/user.entity'
+import { comparePassword } from './common/utils/crypto.util'
+import { initJwtSecret } from './config/jwt.config'
+import { validatePasswordStrength } from './common/utils/password-policy'
+import { resolveNetworkConfig, type NetworkConfig } from './config/network.config'
+import { isTrustProxyEnabled } from './config/security.config'
+import { uploadGuardMiddleware } from './common/middleware/upload-guard.middleware'
 
 async function bootstrap(): Promise<void> {
   const logger = new Logger('Bootstrap')
+
+  // ============ 启动配置校验（.env 已由 ConfigModule 加载） ============
+  // JWT 密钥与网络/CORS 配置在数据库迁移、Nest 建连与监听之前完成校验，失败立即退出。
+  let network: NetworkConfig
+  try {
+    initJwtSecret(logger)
+    const explicitAdminPassword = process.env.INIT_ADMIN_PASSWORD
+    if (explicitAdminPassword !== undefined && explicitAdminPassword !== '') {
+      const policyError = validatePasswordStrength(explicitAdminPassword, process.env.INIT_ADMIN_USERNAME || 'admin')
+      if (policyError) {
+        throw new Error(`INIT_ADMIN_PASSWORD 不符合密码策略：${policyError}`)
+      }
+    }
+    network = resolveNetworkConfig()
+  } catch (error) {
+    logger.error(`启动配置校验失败：${(error as Error).message}`)
+    process.exit(1)
+  }
 
   // 插件运行时：加载用户已安装的插件（新客户端为空，一律从插件市场自行安装），
   // 再把模块与实体交给 Nest / TypeORM
@@ -50,7 +77,7 @@ async function bootstrap(): Promise<void> {
   const pendingSync = fs.existsSync(syncRequiredMarker())
 
   const prefix = process.env.APP_PREFIX || 'api'
-  const port = Number(process.env.APP_PORT || 3000)
+  const port = network.port
 
   // ============ 待生效的数据库恢复（§6.9） ============
   // 界面上点「恢复」只做暂存，真正的文件替换必须发生在 TypeORM 建连之前：
@@ -83,7 +110,38 @@ async function bootstrap(): Promise<void> {
 
   const app = await NestFactory.create<NestExpressApplication>(
     AppModule.register(runtime.modules, runtime.entities),
-    { bufferLogs: false },
+    {
+      bufferLogs: false,
+      ...(network.https
+        ? { httpsOptions: { key: network.https.key, cert: network.https.cert } }
+        : {}),
+    },
+  )
+
+  // SE-03：安全响应头（helmet）与反向代理信任配置（默认只信 req.ip，不读取 XFF）
+  const expressApp = app.getHttpAdapter().getInstance()
+  if (isTrustProxyEnabled()) expressApp.set('trust proxy', 1)
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'self'"],
+          scriptSrc: ["'self'"],
+          styleSrc: ["'self'", "'unsafe-inline'"],
+          imgSrc: ["'self'", 'data:', 'blob:'],
+          frameSrc: ["'self'", 'blob:'],
+          fontSrc: ["'self'", 'data:'],
+          connectSrc: ["'self'"],
+          mediaSrc: ["'self'", 'blob:'],
+          workerSrc: ["'self'", 'blob:'],
+          objectSrc: ["'none'"],
+          frameAncestors: ["'self'"],
+          baseUri: ["'self'"],
+          formAction: ["'self'"],
+        },
+      },
+      crossOriginEmbedderPolicy: false,
+    }),
   )
 
   app.setGlobalPrefix(prefix)
@@ -105,13 +163,19 @@ async function bootstrap(): Promise<void> {
   app.useGlobalInterceptors(new LogInterceptor(app.get(Reflector), app.get(SystemService)))
   app.useGlobalFilters(new HttpExceptionFilter())
 
-  // 跨域
-  const corsOrigin = process.env.CORS_ORIGIN || '*'
+  // 跨域：仅允许显式白名单来源；无 Origin 的请求（curl/桌面同源/探活）不受影响
+  const allowedOrigins = new Set(network.corsOrigins)
   app.enableCors({
-    origin: corsOrigin === '*' ? true : corsOrigin.split(',').map((s) => s.trim()),
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true)
+      return callback(null, allowedOrigins.has(origin))
+    },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
   })
+
+  // SE-03：全局上传并发/窗口配额守卫（覆盖内核与动态插件全部上传路由）
+  app.use(uploadGuardMiddleware)
 
   // 静态托管前端构建产物：打包版与 API 同源，免 Nginx、免跨域
   serveWebDist(app, prefix)
@@ -122,13 +186,51 @@ async function bootstrap(): Promise<void> {
   // 允许「恢复」触发自重启（先优雅关闭再拉起新进程）
   registerRestartableApp(app)
 
-  await listenWithRetry(app, port, logger)
+  // 先完成 Nest 生命周期（含种子初始化），再做局域网默认弱密码检查，最后才监听
+  await app.init()
+  if (network.lanAccess) {
+    try {
+      await assertLanStrongPasswords(app)
+    } catch (error) {
+      await app.close().catch(() => undefined)
+      throw error
+    }
+  }
+
+  await listenWithRetry(app, port, network.host, logger)
 
   // schema 同步已完成，清理一次性标记
   if (pendingSync) clearSyncRequired()
 
-  logger.log(`应用已启动: http://localhost:${port}/${prefix}`)
-  logger.log(`接口文档: http://localhost:${port}/${prefix}`)
+  const protocol = network.https ? 'https' : 'http'
+  const displayHost = network.host === '0.0.0.0' || network.host === '::' ? '127.0.0.1' : network.host
+  logger.log(
+    `应用已启动: ${protocol}://${displayHost}:${port}/${prefix}（监听 ${network.host}:${port}，${network.lanAccess ? 'LAN/HTTPS' : '本机'}）`,
+  )
+  logger.log(`接口文档: ${protocol}://${displayHost}:${port}/${prefix}`)
+}
+
+/** 局域网模式启动前检查：启用账号仍使用默认弱密码时拒绝启动（只列出用户名） */
+async function assertLanStrongPasswords(app: NestExpressApplication): Promise<void> {
+  const dataSource = app.get(DataSource)
+  const users = await dataSource
+    .getRepository(User)
+    .createQueryBuilder('u')
+    .addSelect('u.password')
+    .where('u.status = :status', { status: 1 })
+    .getMany()
+  const weakUsernames: string[] = []
+  for (const user of users) {
+    if (user.password && (await comparePassword('123456', user.password))) {
+      weakUsernames.push(user.username)
+    }
+  }
+  if (weakUsernames.length) {
+    throw new Error(
+      `LAN_ACCESS=true 时禁止启用账号仍使用默认弱密码：${weakUsernames.join(', ')}；` +
+        '请先修改这些账号的密码后再启动。',
+    )
+  }
 }
 
 /** 密钥缺失 / 不匹配等致命错误：打印原因并退出，绝不让 TypeORM 用错密钥去开库 */
@@ -345,12 +447,13 @@ async function prepareVault(
 async function listenWithRetry(
   app: NestExpressApplication,
   port: number,
+  host: string,
   logger: Logger,
 ): Promise<void> {
   const maxAttempts = 20
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      await app.listen(port, '0.0.0.0')
+      await app.listen(port, host)
       return
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code
@@ -432,4 +535,8 @@ function serveWebDist(app: NestExpressApplication, prefix: string): void {
   new Logger('Static').log(`前端已托管: ${webDir}`)
 }
 
-bootstrap()
+bootstrap().catch((error) => {
+  const logger = new Logger('Bootstrap')
+  logger.error(`启动失败：${error instanceof Error ? error.message : String(error)}`)
+  process.exit(1)
+})

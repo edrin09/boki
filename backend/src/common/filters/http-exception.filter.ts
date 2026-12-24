@@ -33,7 +33,18 @@ export class HttpExceptionFilter implements ExceptionFilter {
       status = exception.getStatus()
       code = status
       const res = exception.getResponse() as any
-      if (typeof res === 'string') {
+      // SE-03：Nest FileInterceptor 会把 Multer LIMIT_FILE_SIZE 转成 PayloadTooLargeException('File too large')，
+      // 这里统一映射为业务错误码 FILE_TOO_LARGE 与中文提示（HTTP 413）。
+      const rawMessage = typeof res === 'string' ? res : Array.isArray(res?.message) ? res.message[0] : res?.message
+      const isMulterFileTooLarge = status === HttpStatus.PAYLOAD_TOO_LARGE && (
+        exception.message === 'File too large' ||
+        rawMessage === 'File too large' ||
+        (res && typeof res === 'object' && res.error === 'Payload Too Large')
+      )
+      if (isMulterFileTooLarge) {
+        code = 'FILE_TOO_LARGE'
+        message = '上传文件超过大小限制'
+      } else if (typeof res === 'string') {
         message = res
       } else if (res && typeof res === 'object') {
         message = res.message ?? exception.message
@@ -53,6 +64,18 @@ export class HttpExceptionFilter implements ExceptionFilter {
         }
       } else {
         message = exception.message
+      }
+    } else if ((exception as any)?.name === 'MulterError') {
+      // SE-03：上传超限/非法统一中文 JSON，绝不落成 500
+      const multerCode = String((exception as any)?.code ?? '')
+      if (multerCode === 'LIMIT_FILE_SIZE') {
+        status = HttpStatus.PAYLOAD_TOO_LARGE
+        code = 'FILE_TOO_LARGE'
+        message = '上传文件超过大小限制'
+      } else {
+        status = HttpStatus.BAD_REQUEST
+        code = 'UPLOAD_INVALID'
+        message = '上传文件不符合要求'
       }
     } else if (exception instanceof QueryFailedError) {
       const driverError: any = (exception as any).driverError ?? {}

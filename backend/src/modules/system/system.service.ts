@@ -1,17 +1,20 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
-import { LessThan, Repository } from 'typeorm'
+import { Repository } from 'typeorm'
 import { createReadStream, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import * as fs from 'node:fs/promises'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { SysLog } from '../../entities/sys-log.entity'
+import { SysLoginLog } from '../../entities/sys-login-log.entity'
+import { computeLogHash, SYS_LOG_RAW_SELECT } from '../../common/utils/log-hash.util'
 import { User } from '../../entities/user.entity'
 import { Company } from '../../entities/company.entity'
 import { Account } from '../../entities/account.entity'
@@ -27,10 +30,13 @@ import {
   exportPlainDatabase,
   isPlaintextDatabase,
 } from '../../vault/vault-backup'
-import { stagePendingRestore } from '../../vault/pending-restore'
-import { scheduleSelfRestart, processStartedAt } from '../../vault/self-restart'
+import { readPendingRestore, stagePendingRestore } from '../../vault/pending-restore'
+import { isRestartScheduled, scheduleSelfRestart, processStartedAt } from '../../vault/self-restart'
 import { requireCompanyId } from '../../common/company/company-context'
-import { DEFAULT_AUTO_POST_THRESHOLD } from '../../common/company/company.constants'
+import {
+  DEFAULT_ALLOW_SELF_APPROVAL,
+  DEFAULT_AUTO_POST_THRESHOLD,
+} from '../../common/company/company.constants'
 import { invalidateCompanyCache } from '../../common/company/company-scope.interceptor'
 import { CompanyScopedRepository } from '../../common/company/company.repository'
 import { InjectCompanyRepo } from '../../common/company/company-repo.decorator'
@@ -42,6 +48,7 @@ export class SystemService {
 
   constructor(
     @InjectRepository(SysLog) private readonly logRepo: Repository<SysLog>,
+    @InjectRepository(SysLoginLog) private readonly loginLogRepo: Repository<SysLoginLog>,
     @InjectRepository(User) private readonly userRepo: Repository<User>,
     @InjectRepository(Company) private readonly companyRepo: Repository<Company>,
     @InjectCompanyRepo(Partner) private readonly partnerRepo: CompanyScopedRepository<Partner>,
@@ -68,6 +75,7 @@ export class SystemService {
     taxDeclareCycle: string
     autoPostEnabled: number
     autoPostThreshold: number
+    allowSelfApproval: number
   }> {
     const companyId = requireCompanyId()
     const company = await this.companyRepo.findOne({ where: { id: companyId } })
@@ -80,8 +88,9 @@ export class SystemService {
       taxpayerType: company?.taxpayerType ?? 'small_scale',
       vatRate: company?.vatRate ?? null,
       taxDeclareCycle: company?.taxDeclareCycle ?? 'month',
-      autoPostEnabled: company?.autoPostEnabled ?? 1,
+      autoPostEnabled: company?.autoPostEnabled ?? 0,
       autoPostThreshold: company?.autoPostThreshold ?? DEFAULT_AUTO_POST_THRESHOLD,
+      allowSelfApproval: company?.allowSelfApproval ?? DEFAULT_ALLOW_SELF_APPROVAL,
     }
   }
 
@@ -94,6 +103,7 @@ export class SystemService {
     taxDeclareCycle?: string
     autoPostEnabled?: number
     autoPostThreshold?: number
+    allowSelfApproval?: number
   }): Promise<{ message: string }> {
     const companyId = requireCompanyId()
     const company = await this.companyRepo.findOne({ where: { id: companyId } })
@@ -105,6 +115,7 @@ export class SystemService {
     if (dto.taxDeclareCycle !== undefined) company.taxDeclareCycle = dto.taxDeclareCycle
     if (dto.autoPostEnabled !== undefined) company.autoPostEnabled = dto.autoPostEnabled
     if (dto.autoPostThreshold !== undefined) company.autoPostThreshold = dto.autoPostThreshold
+    if (dto.allowSelfApproval !== undefined) company.allowSelfApproval = dto.allowSelfApproval ? 1 : 0
     await this.companyRepo.save(company)
     invalidateCompanyCache(companyId)
     return { message: '公司信息已保存' }
@@ -122,6 +133,7 @@ export class SystemService {
       partnerCount,
       voucherCount,
       draftCount,
+      postedCount,
       todayVoucherCount,
       monthVoucherCount,
       companyCount,
@@ -130,6 +142,7 @@ export class SystemService {
       this.partnerRepo.count(),
       this.voucherRepo.count(),
       this.voucherRepo.count({ where: { status: 'draft' } }),
+      this.voucherRepo.count({ where: { status: 'posted' } }),
       this.voucherRepo
         .createQueryBuilder('v')
         .where('v.voucherDate = :today', { today })
@@ -146,6 +159,7 @@ export class SystemService {
       partnerCount,
       voucherCount,
       draftCount,
+      postedCount,
       todayVoucherCount,
       monthVoucherCount,
       companyCount,
@@ -155,7 +169,7 @@ export class SystemService {
   // ==================== 操作日志 ====================
 
   async findLogs(
-    query: PaginationQueryDto & { module?: string; username?: string; success?: string },
+    query: PaginationQueryDto & { module?: string; username?: string; success?: string; recordId?: string; entityType?: string },
   ): Promise<PageResult<any>> {
     const page = query.page ?? 1
     const pageSize = query.pageSize ?? 20
@@ -167,6 +181,8 @@ export class SystemService {
       })
     }
     if (query.module) qb.andWhere('l.module = :module', { module: query.module })
+    if (query.recordId) qb.andWhere('l.recordId = :recordId', { recordId: query.recordId })
+    if (query.entityType) qb.andWhere('l.entityType = :entityType', { entityType: query.entityType })
     if (query.username) qb.andWhere('l.username = :username', { username: query.username })
     if (query.success !== undefined && query.success !== '') {
       qb.andWhere('l.success = :success', { success: query.success === 'true' || query.success === '1' })
@@ -193,20 +209,277 @@ export class SystemService {
     return { list, total, page, pageSize }
   }
 
-  async cleanLogs(keepDays = 30): Promise<{ message: string }> {
-    // created_at 为 UTC 字符串，cutoff 同样转成 UTC 再比较（原先用 Date 等值匹配，永远删不掉）
-    const cutoff = new Date(Date.now() - keepDays * 86400000)
-      .toISOString()
-      .slice(0, 19)
-      .replace('T', ' ')
-    const result = await this.logRepo.delete({ createdAt: LessThan(cutoff) as any })
-    return { message: `已清理 ${result.affected ?? 0} 条历史日志` }
+  /** AU-05：串行化日志写入/清理/校验，保证哈希链顺序（SQLite 单写者） */
+  private logChain: Promise<unknown> = Promise.resolve()
+
+  private serializeLog<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.logChain.then(fn, fn)
+    this.logChain = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
   }
 
-  /** 记录日志（由日志拦截器调用） */
+  /** AU-05：归档目录（<DB目录>/log-archive），不参与 cleanLogs 清理 */
+  private get logArchiveDir(): string {
+    const dir = path.join(path.dirname(resolveDatabasePath()), 'log-archive')
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+    return dir
+  }
+
+  /** AU-05：清理动作独立文件日志（<DB目录>/logs/audit-clean.log） */
+  private get auditCleanLogFile(): string {
+    const dir = path.join(path.dirname(resolveDatabasePath()), 'logs')
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+    return path.join(dir, 'audit-clean.log')
+  }
+
+  /** AU-06：登录/认证事件日志分页查询（本地时间口径与操作日志一致） */
+  async findLoginLogs(
+    query: PaginationQueryDto & { username?: string; success?: string; event?: string },
+  ): Promise<PageResult<any>> {
+    const page = query.page ?? 1
+    const pageSize = query.pageSize ?? 20
+    const qb = this.loginLogRepo.createQueryBuilder('l')
+    if (query.username) qb.andWhere('l.username LIKE :un', { un: `%${query.username}%` })
+    if (query.event) qb.andWhere('l.event = :event', { event: query.event })
+    if (query.success !== undefined && query.success !== '') {
+      qb.andWhere('l.success = :success', { success: query.success === 'true' || query.success === '1' })
+    }
+    if (query.keyword) {
+      qb.andWhere('(l.username LIKE :kw OR l.ip LIKE :kw OR l.failReason LIKE :kw)', { kw: `%${query.keyword}%` })
+    }
+    const total = await qb.getCount()
+    const { entities, raw } = await qb
+      .addSelect(`datetime(l.createdAt, 'localtime')`, 'localCreatedAt')
+      .orderBy(`datetime(l.createdAt, 'localtime')`, 'DESC')
+      .skip((page - 1) * pageSize)
+      .take(pageSize)
+      .getRawAndEntities()
+    const list = entities.map((e, i) => ({ ...e, createdAt: raw[i]?.localCreatedAt ?? e.createdAt }))
+    return { list, total, page, pageSize }
+  }
+
+  /**
+   * AU-05：清理历史日志（先归档后删除，至少保留 7 天）。
+   * 归档文件写入 <DB目录>/log-archive/sys-log-<时间戳>.jsonl 及 .sha256 清单，
+   * 同时写独立文件日志 audit-clean.log 与一条 sys_log。
+   */
+  async cleanLogs(
+    keepDays = 30,
+    operator?: { id?: string | null; username?: string | null },
+  ): Promise<{
+    message: string
+    archivedCount: number
+    archiveFile: string | null
+    archiveHash: string | null
+    deletedCount: number
+  }> {
+    if (!Number.isInteger(keepDays) || keepDays < 7) {
+      throw new BadRequestException('至少保留 7 天的日志，不能清理更近的日志')
+    }
+    const outcome = await this.serializeLog(async () => {
+      // created_at 为 UTC 字符串，cutoff 同样转成 UTC 再比较（原先用 Date 等值匹配，永远删不掉）
+      const cutoff = new Date(Date.now() - keepDays * 86400000)
+        .toISOString()
+        .slice(0, 19)
+        .replace('T', ' ')
+      const rows: Record<string, any>[] = await this.logRepo.query(
+        `SELECT ${SYS_LOG_RAW_SELECT} FROM sys_log WHERE created_at < ? ORDER BY seq ASC`,
+        [cutoff],
+      )
+      let archiveFile: string | null = null
+      let archiveHash: string | null = null
+      if (rows.length > 0) {
+        const dir = this.logArchiveDir
+        const fileName = `sys-log-${this.backupStamp()}.jsonl`
+        const filePath = path.join(dir, fileName)
+        const content = rows.map((r) => JSON.stringify(r)).join('\n') + '\n'
+        archiveHash = createHash('sha256').update(content, 'utf8').digest('hex')
+        await fs.writeFile(filePath, content, 'utf8')
+        await fs.writeFile(`${filePath}.sha256`, `${archiveHash}  ${fileName}\ncount=${rows.length}\n`, 'utf8')
+        archiveFile = filePath
+      }
+      let deletedCount = 0
+      if (rows.length > 0) {
+        await this.logRepo.query('DELETE FROM sys_log WHERE created_at < ?', [cutoff])
+        deletedCount = rows.length
+      }
+      const cleanRecord = {
+        time: new Date().toISOString(),
+        operatorId: operator?.id ?? null,
+        operatorName: operator?.username ?? null,
+        keepDays,
+        archivedCount: rows.length,
+        archiveFile,
+        archiveHash,
+        deletedCount,
+      }
+      await fs.appendFile(this.auditCleanLogFile, JSON.stringify(cleanRecord) + '\n', 'utf8')
+      return { archivedCount: rows.length, archiveFile, archiveHash, deletedCount }
+    })
+    await this.record({
+      userId: operator?.id ?? null,
+      username: operator?.username ?? null,
+      module: 'system',
+      action: '清理历史日志',
+      method: 'POST',
+      path: '/system/logs/clean',
+      params: JSON.stringify({
+        keepDays,
+        archivedCount: outcome.archivedCount,
+        archiveFile: outcome.archiveFile,
+        archiveHash: outcome.archiveHash,
+        deletedCount: outcome.deletedCount,
+      }),
+      success: true,
+      duration: 0,
+    })
+    return {
+      message: `已归档 ${outcome.archivedCount} 条并清理 ${outcome.deletedCount} 条 ${keepDays} 天前的历史日志`,
+      ...outcome,
+    }
+  }
+
+  /** AU-05：按 seq 顺序重算哈希链，检出被篡改的日志 */
+  async verifyLogChain(): Promise<{
+    valid: boolean
+    total: number
+    firstBrokenId: string | null
+    brokenReason?: string
+  }> {
+    return this.serializeLog(async () => {
+      const rows: Record<string, any>[] = await this.logRepo.query(
+        `SELECT ${SYS_LOG_RAW_SELECT} FROM sys_log ORDER BY seq ASC`,
+      )
+      let prevHash: string | null = null
+      let prevSeq = 0
+      for (const row of rows) {
+        if (row.seq === null || row.seq === undefined || Number(row.seq) <= prevSeq) {
+          return { valid: false, total: rows.length, firstBrokenId: row.id, brokenReason: '序号不连续或乱序' }
+        }
+        if ((row.prevHash ?? null) !== prevHash) {
+          return { valid: false, total: rows.length, firstBrokenId: row.id, brokenReason: 'prev_hash 与前一条不衔接' }
+        }
+        if (!row.hash) {
+          return { valid: false, total: rows.length, firstBrokenId: row.id, brokenReason: '缺少哈希' }
+        }
+        const expected = computeLogHash(prevHash, row)
+        if (row.hash !== expected) {
+          return {
+            valid: false,
+            total: rows.length,
+            firstBrokenId: row.id,
+            brokenReason: '内容与哈希不一致（疑似被篡改）',
+          }
+        }
+        prevHash = row.hash
+        prevSeq = Number(row.seq)
+      }
+      return { valid: true, total: rows.length, firstBrokenId: null }
+    })
+  }
+
+  /** 脱敏并限制深层对象（密码/令牌类字段统一打码，避免把敏感信息写入审计日志） */
+  private redactValue(value: any, depth = 0, seen = new WeakSet<object>()): any {
+    if (value === null || value === undefined) return value ?? null
+    if (value instanceof Date) return value.toISOString()
+    if (typeof value !== 'object') {
+      if (typeof value === 'string' && value.length > 4000) return value.slice(0, 4000) + '…'
+      return value
+    }
+    if (seen.has(value)) return '[Circular]'
+    if (depth > 5) return '[Object]'
+    seen.add(value)
+    try {
+      if (Array.isArray(value)) {
+        return value.slice(0, 200).map((v) => this.redactValue(v, depth + 1, seen))
+      }
+      const out: Record<string, any> = {}
+      for (const [k, v] of Object.entries(value)) {
+        if (/password|passwd|secret|token/i.test(k)) out[k] = '***'
+        else out[k] = this.redactValue(v, depth + 1, seen)
+      }
+      return out
+    } finally {
+      seen.delete(value)
+    }
+  }
+
+  /** AU-03：结构化变更日志（实体类型/记录 ID/前后值，before/after 自动脱敏序列化） */
+  async recordChange(input: {
+    entityType: string
+    recordId: string
+    action: string
+    module?: string
+    before?: any
+    after?: any
+    params?: any
+    userId?: string | null
+    username?: string | null
+    method?: string | null
+    path?: string | null
+    ip?: string | null
+    userAgent?: string | null
+    success?: boolean
+    errorMsg?: string | null
+    duration?: number
+  }): Promise<void> {
+    const serialize = (v: any) => (v === undefined || v === null ? null : JSON.stringify(this.redactValue(v)))
+    await this.record({
+      userId: input.userId ?? null,
+      username: input.username ?? null,
+      module: input.module ?? input.entityType,
+      action: input.action,
+      method: input.method ?? null,
+      path: input.path ?? null,
+      params:
+        input.params === undefined
+          ? null
+          : typeof input.params === 'string'
+            ? input.params
+            : JSON.stringify(this.redactValue(input.params)),
+      entityType: input.entityType,
+      recordId: input.recordId,
+      beforeValue: serialize(input.before),
+      afterValue: serialize(input.after),
+      ip: input.ip ?? null,
+      userAgent: input.userAgent ?? null,
+      success: input.success ?? true,
+      errorMsg: input.errorMsg ?? null,
+      duration: input.duration ?? 0,
+    })
+  }
+
+  /** 写入一条日志并接到哈希链尾部（调用方需持有 serializeLog 串行锁） */
+  private async writeLogWithHash(entry: Partial<SysLog>): Promise<void> {
+    // 取上一条、插入、回写 hash 必须在同一事务内，避免进程异常中止留下「无哈希」断链
+    await this.logRepo.manager.transaction(async (manager) => {
+      const prevRows: Array<{ seq: number | null; hash: string | null }> = await manager.query(
+        'SELECT seq, hash FROM sys_log ORDER BY seq DESC LIMIT 1',
+      )
+      const prev = prevRows[0]
+      const seq = prev?.seq ? Number(prev.seq) + 1 : 1
+      const prevHash: string | null = prev?.hash ?? null
+      const saved = await manager.save(
+        SysLog,
+        manager.create(SysLog, { ...entry, seq, prevHash, hash: null } as Partial<SysLog>),
+      )
+      const rows: Record<string, any>[] = await manager.query(
+        `SELECT ${SYS_LOG_RAW_SELECT} FROM sys_log WHERE id = ?`,
+        [saved.id],
+      )
+      if (!rows[0]) return
+      const hash = computeLogHash(prevHash, rows[0])
+      await manager.update(SysLog, saved.id, { hash })
+    })
+  }
+
+  /** 记录日志（由日志拦截器与业务显式审计调用；串行写入并维护哈希链） */
   async record(entry: Partial<SysLog>): Promise<void> {
     try {
-      await this.logRepo.save(this.logRepo.create(entry))
+      await this.serializeLog(() => this.writeLogWithHash(entry))
     } catch (err) {
       this.logger.warn(`写入操作日志失败: ${(err as Error).message}`)
     }
@@ -337,6 +610,51 @@ export class SystemService {
     return out
   }
 
+  /** 同一实例内恢复互斥：并发/重复触发只允许一个进入安全备份、暂存与调度 */
+  private restoreInProgress = false
+
+  /**
+   * 生成不冲突的安全备份文件名（同秒多次触发时追加 -1、-2…），
+   * 避免 VACUUM INTO 因目标已存在抛 500。
+   */
+  private uniqueSafetyBackupName(prefix: string): string {
+    const stamp = this.backupStamp()
+    let name = `${prefix}-${stamp}.db`
+    let seq = 1
+    while (existsSync(path.join(this.backupDir, name))) {
+      name = `${prefix}-${stamp}-${seq}.db`
+      seq += 1
+    }
+    return name
+  }
+
+  /**
+   * 恢复入口幂等判定（在参数/兼容性校验通过之后、任何异步操作之前同步调用）。
+   *
+   * - 已有恢复在执行中或已安排重启：同目标返回幂等 200，不同目标返回明确中文 409；
+   * - 通过时置位进程内互斥标记，调用方必须在 finally 中释放。
+   */
+  private checkRestoreGuard(
+    targetName: string,
+  ):
+    | { kind: 'proceed' }
+    | { kind: 'idempotent' }
+    | { kind: 'conflict'; message: string } {
+    if (this.restoreInProgress) return { kind: 'idempotent' }
+    const pending = readPendingRestore()
+    if (isRestartScheduled() || pending) {
+      if (pending && pending.sourceName !== targetName) {
+        return {
+          kind: 'conflict',
+          message: `已有待生效的恢复（${pending.sourceName}），请等待服务重启完成后再操作`,
+        }
+      }
+      return { kind: 'idempotent' }
+    }
+    this.restoreInProgress = true
+    return { kind: 'proceed' }
+  }
+
   /**
    * 从备份恢复（**重启后生效**，运行期只做暂存）
    *
@@ -358,24 +676,38 @@ export class SystemService {
       throw new BadRequestException({ code: 50011, message: compatible.message })
     }
 
-    // 当前库先做一份一致性快照（VACUUM INTO：把 WAL 里未落盘的提交也带上，
-    // 裸 copyFile 会丢这部分数据）
-    const stamp = this.backupStamp()
-    const safety = path.join(this.backupDir, `pre-restore-${stamp}.db`)
-    await createBackupSnapshot(resolveDatabasePath(), safety)
+    const guard = this.checkRestoreGuard(safe)
+    if (guard.kind !== 'proceed') {
+      if (guard.kind === 'conflict') throw new ConflictException(guard.message)
+      return {
+        restarting: true,
+        message: '恢复已安排或正在重启，请勿重复操作',
+        filename: '',
+      }
+    }
 
-    stagePendingRestore(source, safe)
+    try {
+      // 当前库先做一份一致性快照（VACUUM INTO：把 WAL 里未落盘的提交也带上，
+      // 裸 copyFile 会丢这部分数据）
+      const safety = path.join(this.backupDir, this.uniqueSafetyBackupName('pre-restore'))
+      await createBackupSnapshot(resolveDatabasePath(), safety)
 
-    // 响应写完后自动重启：新进程启动时在「无连接」状态下原子换库
-    scheduleSelfRestart({ log: (message) => this.logger.warn(message) })
+      stagePendingRestore(source, safe)
 
-    this.logger.warn(`已暂存备份 ${safe}，安全备份: ${path.basename(safety)}；服务即将自动重启换库`)
-    return {
-      restarting: true,
-      message:
-        `已从备份「${safe}」恢复，恢复前的安全备份已保存为 ${path.basename(safety)}。` +
-        '服务正在自动重启以切换到新库，请稍候（约 10 秒），重启后需要重新登录。',
-      filename: safety,
+      // 响应写完后自动重启：新进程启动时在「无连接」状态下原子换库
+      scheduleSelfRestart({ log: (message) => this.logger.warn(message) })
+
+      const safetyName = path.basename(safety)
+      this.logger.warn(`已暂存备份 ${safe}，安全备份: ${safetyName}；服务即将自动重启换库`)
+      return {
+        restarting: true,
+        message:
+          `已从备份「${safe}」恢复，恢复前的安全备份已保存为 ${safetyName}。` +
+          '服务正在自动重启以切换到新库，请稍候（约 10 秒），重启后需要重新登录。',
+        filename: safetyName,
+      }
+    } finally {
+      this.restoreInProgress = false
     }
   }
 
@@ -399,7 +731,6 @@ export class SystemService {
       throw new BadRequestException('恢复会覆盖当前全部数据，请确认后重试')
     }
 
-    const stamp = this.backupStamp()
     const tmpDir = path.join(os.tmpdir(), 'boki-vault-restore')
     if (!existsSync(tmpDir)) mkdirSync(tmpDir, { recursive: true })
     const plainFile = path.join(tmpDir, `upload-${randomBytes(6).toString('hex')}.db`)
@@ -463,27 +794,43 @@ export class SystemService {
         throw new BadRequestException(`加密校验失败（凭证 ${before} → ${after}），已中止恢复，当前数据未改动`)
       }
 
-      // 4) 当前库先做一致性快照（含 WAL 中未落盘的提交）
-      const safety = path.join(this.backupDir, `pre-restore-plain-${stamp}.db`)
-      await createBackupSnapshot(resolveDatabasePath(), safety)
+      const guard = this.checkRestoreGuard(file.originalname)
+      if (guard.kind !== 'proceed') {
+        if (guard.kind === 'conflict') throw new ConflictException(guard.message)
+        return {
+          restarting: true,
+          message: '恢复已安排或正在重启，请勿重复操作',
+          filename: '',
+          vouchers: after,
+        }
+      }
 
-      // 5) 只暂存，不覆盖运行中的主库（重启时由 main.ts 替换）
-      stagePendingRestore(encFile, file.originalname)
+      try {
+        // 4) 当前库先做一致性快照（含 WAL 中未落盘的提交）
+        const safety = path.join(this.backupDir, this.uniqueSafetyBackupName('pre-restore-plain'))
+        await createBackupSnapshot(resolveDatabasePath(), safety)
 
-      // 响应写完后自动重启：新进程启动时在「无连接」状态下原子换库
-      scheduleSelfRestart({ log: (message) => this.logger.warn(message) })
+        // 5) 只暂存，不覆盖运行中的主库（重启时由 main.ts 替换）
+        stagePendingRestore(encFile, file.originalname)
 
-      this.logger.warn(
-        `已暂存上传的明文库「${file.originalname}」（凭证 ${after} 条），安全备份: ${path.basename(safety)}；服务即将自动重启换库`,
-      )
-      return {
-        restarting: true,
-        message:
-          `已恢复「${file.originalname}」并用当前密钥重新加密（凭证 ${after} 条）。` +
-          `恢复前的安全备份已保存为 ${path.basename(safety)}。` +
-          '服务正在自动重启以切换到新库，请稍候（约 10 秒），重启后需要重新登录。',
-        filename: safety,
-        vouchers: after,
+        // 响应写完后自动重启：新进程启动时在「无连接」状态下原子换库
+        scheduleSelfRestart({ log: (message) => this.logger.warn(message) })
+
+        const safetyName = path.basename(safety)
+        this.logger.warn(
+          `已暂存上传的明文库「${file.originalname}」（凭证 ${after} 条），安全备份: ${safetyName}；服务即将自动重启换库`,
+        )
+        return {
+          restarting: true,
+          message:
+            `已恢复「${file.originalname}」并用当前密钥重新加密（凭证 ${after} 条）。` +
+            `恢复前的安全备份已保存为 ${safetyName}。` +
+            '服务正在自动重启以切换到新库，请稍候（约 10 秒），重启后需要重新登录。',
+          filename: safetyName,
+          vouchers: after,
+        }
+      } finally {
+        this.restoreInProgress = false
       }
     } finally {
       for (const p of [

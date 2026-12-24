@@ -11,11 +11,11 @@
               accept=".db,.sqlite,.sqlite3"
               :before-upload="onRestorePlain"
             >
-              <el-button v-permission="'system:backup:restore'" type="warning" :loading="restoringPlain">
+              <el-button v-permission:all="['system:backup:restore', 'system:backup']" type="warning" :loading="restoringPlain">
                 上传明文库恢复
               </el-button>
             </el-upload>
-            <el-button v-permission="'system:backup:download'" type="primary" :loading="creating" @click="onCreate">
+            <el-button v-permission="'system:backup'" v-role="'admin'" type="primary" :loading="creating" @click="onCreate">
               <el-icon><Download /></el-icon>立即备份
             </el-button>
           </div>
@@ -50,7 +50,7 @@
                   明文下载
                 </el-button>
                 <el-button
-                  v-permission="'system:backup:restore'"
+                  v-permission:all="['system:backup:restore', 'system:backup']"
                   link
                   type="warning"
                   @click="onRestore(row)"
@@ -269,11 +269,18 @@ async function onDownloadPlain(row: any) {
 
 async function onRestore(row: any) {
   try {
-    await ElMessageBox.confirm(
+    await ElMessageBox.prompt(
       `将用备份「${row.filename}」恢复数据：系统会先自动生成一份 pre-restore 安全备份，` +
-        '然后自动重启服务切换到新库。重启期间页面会短暂失去连接（约 10 秒），完成后自动刷新并需重新登录。确定恢复吗？',
+        '然后自动重启服务切换到新库。重启期间页面会短暂失去连接（约 10 秒），完成后自动刷新并需重新登录。' +
+        '此操作不可撤销，请输入「恢复」确认。',
       '恢复数据',
-      { type: 'warning', confirmButtonText: '确定恢复', cancelButtonText: '取消' },
+      {
+        type: 'warning',
+        confirmButtonText: '确定恢复',
+        cancelButtonText: '取消',
+        inputPlaceholder: '请输入「恢复」',
+        inputValidator: (v: string) => (v && v.trim() === '恢复' ? true : '请输入「恢复」两个字以确认'),
+      },
     )
   } catch {
     return
@@ -287,11 +294,18 @@ async function onRestore(row: any) {
 
 async function onRestorePlain(file: File) {
   try {
-    await ElMessageBox.confirm(
+    await ElMessageBox.prompt(
       `将用「${file.name}」恢复数据：系统会先用当前密钥把该文件加密并暂存，同时生成一份 pre-restore-plain 安全备份，` +
-        '然后自动重启服务切换到新库。重启期间页面会短暂失去连接，完成后自动刷新并需重新登录。确定继续吗？',
+        '然后自动重启服务切换到新库。重启期间页面会短暂失去连接，完成后自动刷新并需重新登录。' +
+        '此操作不可撤销，请输入「恢复」确认。',
       '上传明文库恢复',
-      { type: 'warning', confirmButtonText: '确定恢复', cancelButtonText: '取消' },
+      {
+        type: 'warning',
+        confirmButtonText: '确定恢复',
+        cancelButtonText: '取消',
+        inputPlaceholder: '请输入「恢复」',
+        inputValidator: (v: string) => (v && v.trim() === '恢复' ? true : '请输入「恢复」两个字以确认'),
+      },
     )
   } catch {
     return false

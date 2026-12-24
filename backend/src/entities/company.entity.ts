@@ -61,10 +61,18 @@ export class Company extends BaseEntity {
   @Column({
     name: 'auto_post_enabled',
     type: 'int',
-    default: 1,
-    comment: '是否上传即自动生成凭证草稿：1 开启 0 关闭',
+    default: 0,
+    comment: '默认关闭：0 关闭 1 开启；是否上传即自动生成凭证草稿',
   })
   autoPostEnabled: number
+
+  @Column({
+    name: 'allow_self_approval',
+    type: 'int',
+    default: 1,
+    comment: '单人账套：允许制单人自己审核自己的凭证（1 允许 0 禁止独立审核）。默认开启',
+  })
+  allowSelfApproval: number
 
   @Column({ name: 'legal_person', length: 50, nullable: true, comment: '法定代表人' })
   legalPerson: string | null

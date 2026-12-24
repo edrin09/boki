@@ -9,14 +9,17 @@ import { Role } from '../entities/role.entity'
 import { User } from '../entities/user.entity'
 import { Company } from '../entities/company.entity'
 import { UserCompany } from '../entities/user-company.entity'
+import { SysConfig } from '../entities/sys-config.entity'
 import { hashPassword } from '../common/utils/crypto.util'
-import { ACCOUNT_SEED, CATEGORY_LABELS, inferCategory } from './seeds/account.seed'
+import { generateStrongPassword, validatePasswordStrength } from '../common/utils/password-policy'
+import { findRoleConflicts } from '../common/constants/role-exclusion'
+import { ACCOUNT_SEED, CATEGORY_LABELS, KEEP, inferCategory } from './seeds/account.seed'
+import { seedDefaultReportItemMaps } from '../common/report/report-item-map.catalog'
 import {
   OBSOLETE_PERMISSION_CODES,
   PERMISSION_SEED,
   ROLE_SEED,
   SeedPermissionNode,
-  USER_SEED,
 } from './seeds/permission.seed'
 
 /** 首次启动时创建的默认公司编码 */
@@ -36,10 +39,12 @@ export class SeedService {
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
+    // 顺序：权限树 → 增量补权限 → 清理废弃权限 → 增量补角色 → 增量补角色权限。
+    // 新增权限码必须先落库，seedRoles 在存量库里增量创建新角色时才能按 code 查到。
     await this.seedPermissions()
-    await this.seedRoles()
     await this.syncPermissions()
     await this.cleanupObsoletePermissions()
+    await this.seedRoles()
     await this.syncRolePermissions()
 
     await this.seedUsers()
@@ -52,6 +57,15 @@ export class SeedService {
       await this.seedAccounts(company.id)
       await this.ensureUserCompanyAccess(company.id)
       await this.restoreCompanyBackup(company)
+    }
+    await this.ensureReportItemMaps()
+  }
+
+  /** RP-03/RP-04：为所有已有公司补齐报表默认映射（幂等，仅补缺失） */
+  private async ensureReportItemMaps(): Promise<void> {
+    const companies = await this.companyRepo.find()
+    for (const c of companies) {
+      await seedDefaultReportItemMaps(this.accountRepo.manager, c.id)
     }
   }
 
@@ -86,29 +100,61 @@ export class SeedService {
     this.logger.log(`已初始化权限 ${await this.permissionRepo.count()} 条`)
   }
 
-  /** 初始化角色并分配权限 */
+  /**
+   * 初始化角色并分配权限。
+   *
+   * 首次启动创建全部种子角色；存量库按 code 增量创建缺失角色
+   * （如 IC-02 新增的 reviewer/bookkeeper），不删除、不改既有角色 code 与自定义权限。
+   */
   private async seedRoles(): Promise<void> {
-    const count = await this.roleRepo.count()
-    if (count > 0) return
-
+    const existedCount = await this.roleRepo.count()
     const allPermissions = await this.permissionRepo.find()
     const byCode = new Map(allPermissions.map((p) => [p.code, p]))
 
+    let created = 0
     for (const def of ROLE_SEED) {
+      const existing = await this.roleRepo.findOne({ where: { code: def.code } })
+      if (existing) {
+        // IC-02：存量库会计角色保留权限不动，仅把「一人多岗」说明补进 description
+        if (
+          def.code === 'accountant' &&
+          existing.description !== def.description
+        ) {
+          existing.description = def.description
+          await this.roleRepo.save(existing)
+          this.logger.warn(
+            '存量库角色 accountant 已补充说明：保留一人多岗，可与 reviewer/bookkeeper 配合拆分（与出纳互斥）',
+          )
+        }
+        continue
+      }
+
       const role = this.roleRepo.create({
         code: def.code,
         name: def.name,
         description: def.description,
         isSystem: true,
+        permissionCustomized: false,
         sort: def.sort,
       })
       const permissions = def.allPermissions
         ? allPermissions
-        : def.permissions.map((code) => byCode.get(code)).filter(Boolean)
-      role.permissions = permissions as Permission[]
+        : (def.permissions.map((code) => byCode.get(code)).filter(Boolean) as Permission[])
+      role.permissions = permissions
       await this.roleRepo.save(role)
+      created += 1
+      if (existedCount > 0) {
+        this.logger.warn(
+          `存量库已新建角色 ${def.code}（${def.name}），分配权限 ${permissions.length} 条`,
+        )
+      }
     }
-    this.logger.log(`已初始化角色 ${await this.roleRepo.count()} 个`)
+
+    if (existedCount === 0) {
+      this.logger.log(`已初始化角色 ${await this.roleRepo.count()} 个`)
+    } else if (created > 0) {
+      this.logger.warn(`存量库增量创建角色 ${created} 个`)
+    }
   }
 
   /**
@@ -178,11 +224,53 @@ export class SeedService {
     this.logger.log(`清理废弃权限 ${ids.length} 条：${rows.map((r) => r.code).join(', ')}`)
   }
 
-  /** 增量补齐角色权限：把种子中新增的权限补发给系统角色（只增不减） */
+  /** 当前种子全部权限码（扁平化） */
+  private collectSeedCodes(): string[] {
+    const codes: string[] = []
+    const walk = (nodes: SeedPermissionNode[]) => {
+      for (const n of nodes) {
+        codes.push(n.code)
+        if (n.children?.length) walk(n.children)
+      }
+    }
+    walk(PERMISSION_SEED)
+    return codes
+  }
+
+  /**
+   * IC-08 增量补齐角色权限（差集 + 自定义标记）。
+   *
+   * - admin 与未自定义的系统角色：保持「只增不减」补齐种子权限。
+   * - 自定义系统角色（permissionCustomized=true）：不再补回被管理员撤销的种子权限，
+   *   只补本版本新增的权限码。新增码通过 sys_config 的 seed.permission.codes
+   *   快照做差集识别；老库首次无快照时以当前种子码初始化，不补任何旧码。
+   */
   private async syncRolePermissions(): Promise<void> {
     const all = await this.permissionRepo.find()
     const byCode = new Map(all.map((p) => [p.code, p]))
+    const configRepo = this.dataSource.getRepository(SysConfig)
+    const SNAPSHOT_KEY = 'seed.permission.codes'
+    const seedCodes = this.collectSeedCodes()
+
+    let knownCodes: string[] | null = null
+    const snapshotRow = await configRepo.findOne({ where: { key: SNAPSHOT_KEY } })
+    if (snapshotRow?.value) {
+      try {
+        const parsed = JSON.parse(snapshotRow.value)
+        if (Array.isArray(parsed)) knownCodes = parsed.filter((x) => typeof x === 'string')
+      } catch {
+        knownCodes = null
+      }
+    }
+    // 老库首次无快照：以当前种子码初始化为已知，不补任何「旧」码
+    const knownSet = new Set(knownCodes ?? seedCodes)
+    const newCodes = new Set(seedCodes.filter((c) => !knownSet.has(c)))
+    if (!knownCodes) {
+      this.logger.log(`角色权限快照初始化：已记录已知权限码 ${seedCodes.length} 个（不补旧码）`)
+    }
+
     let changed = 0
+    const skippedCustom: string[] = []
 
     for (const def of ROLE_SEED) {
       const role = await this.roleRepo.findOne({
@@ -195,15 +283,72 @@ export class SeedService {
       const wanted = def.allPermissions
         ? all
         : (def.permissions.map((code) => byCode.get(code)).filter(Boolean) as Permission[])
-      const missing = wanted.filter((p) => !owned.has(p.id))
+      const isAdmin = def.code === 'admin'
+      const isCustom = !isAdmin && Boolean(role.permissionCustomized)
+      const candidates = isCustom ? wanted.filter((p) => newCodes.has(p.code)) : wanted
+      const missing = candidates.filter((p) => !owned.has(p.id))
+
+      if (isCustom) {
+        const pending = wanted.filter((p) => !owned.has(p.id) && !newCodes.has(p.code))
+        if (missing.length) {
+          this.logger.warn(
+            `角色 ${def.code} 为自定义权限，仅补新增码：${missing.map((p) => p.code).join(', ')}`,
+          )
+        }
+        if (pending.length) {
+          skippedCustom.push(`${def.code}（待补：${pending.map((p) => p.code).join(', ')}）`)
+        }
+      }
+
       if (missing.length === 0) continue
 
       role.permissions = [...(role.permissions ?? []), ...missing]
       await this.roleRepo.save(role)
       changed += missing.length
+      const missingCodes = missing.map((p) => p.code)
+      if (!isCustom) {
+        this.logger.warn(`角色 ${def.code} 已补齐种子权限：${missingCodes.join(', ')}`)
+      }
+      // 存量库升级提示：出纳补 voice:commit（RC-12）等关键增量
+      if (def.code === 'cashier' && missingCodes.includes('voice:commit')) {
+        this.logger.warn('存量库角色 cashier 已补权限 voice:commit（可上传/查看/确认票据）')
+      }
+      if (def.code === 'accountant' && missingCodes.includes('voice:commit')) {
+        this.logger.warn('存量库角色 accountant 已补权限 voice:commit')
+      }
     }
 
     if (changed > 0) this.logger.log(`增量补齐角色权限 ${changed} 条`)
+    if (skippedCustom.length) {
+      this.logger.warn(`以下自定义权限系统角色已跳过补回种子权限：${skippedCustom.join('；')}`)
+    }
+
+    const snapshotJson = JSON.stringify([...seedCodes].sort())
+    if (!snapshotRow) {
+      await configRepo.save(configRepo.create({ key: SNAPSHOT_KEY, value: snapshotJson, remark: 'IC-08 已知种子权限码快照' }))
+    } else if (snapshotRow.value !== snapshotJson) {
+      snapshotRow.value = snapshotJson
+      await configRepo.save(snapshotRow)
+    }
+
+    await this.reportRoleConflicts()
+  }
+
+  /** 存量库互斥角色冲突清单（IC-11）：启动时告警，提醒管理员拆分角色 */
+  private async reportRoleConflicts(): Promise<void> {
+    const users = await this.userRepo.find({ relations: { roles: true } })
+    const hits: string[] = []
+    for (const user of users) {
+      const conflicts = findRoleConflicts((user.roles ?? []).map((r) => r.code))
+      if (!conflicts.length) continue
+      const pairs = conflicts.map((c) => `${c.roleA}↔${c.roleB}`).join('、')
+      hits.push(`${user.username}（${pairs}）`)
+    }
+    if (hits.length) {
+      this.logger.warn(
+        `互斥角色冲突清单（单用户账套可确认保留，建议尽快拆分）：${hits.join('；')}`,
+      )
+    }
   }
 
   /**
@@ -272,7 +417,7 @@ export class SeedService {
       pick('vat_rate', 'vatRate', true)
       pick('tax_declare_cycle', 'taxDeclareCycle', true)
       pick('auto_post_threshold', 'autoPostThreshold', true)
-      pick('auto_post_enabled', 'autoPostEnabled', true)
+      pick('auto_post_enabled', 'autoPostEnabled', false)
       pick('legal_person', 'legalPerson', true)
       pick('industry', 'industry', true)
       pick('address', 'address', true)
@@ -367,7 +512,11 @@ export class SeedService {
           isBank: node.isBank ?? false,
           status: 1,
           sort: node.sort ?? order,
-          remark: null,
+          remark: node.remark ?? null,
+          // AC-07：预置明细科目打 is_system 标记，删除接口据此拒绝（可停用不可删）。
+          // 全新库建表时 fin_account 为空，20261215-01 迁移的 UPDATE 回填不到这些行，
+          // 只能由种子自己写入。
+          isSystem: node.remark === KEEP,
         })
         const saved = await this.accountRepo.save(entity)
         if (node.children?.length) {
@@ -377,10 +526,17 @@ export class SeedService {
     }
 
     await saveRecursive(ACCOUNT_SEED, null, [])
+    await seedDefaultReportItemMaps(this.accountRepo.manager, companyId)
     this.logger.log(`已初始化会计科目 ${await this.accountRepo.count()} 个`)
   }
 
-  /** 初始化默认用户 */
+  /**
+   * 初始化管理员账号（IC-07）
+   * - 全新库只创建 INIT_ADMIN_USERNAME||admin 一个管理员，不再预置演示账号；
+   * - 未设置 INIT_ADMIN_PASSWORD 时生成 16 位加密安全强随机密码，仅在首次启动日志显示一次；
+   * - 显式设置 INIT_ADMIN_PASSWORD 时须满足密码策略，否则启动失败；
+   * - 初始账号 must_change_password=1，首次登录必须改密。
+   */
   private async seedUsers(): Promise<void> {
     const count = await this.userRepo.count()
     if (count > 0) return
@@ -389,24 +545,44 @@ export class SeedService {
     const roleMap = new Map(roles.map((r) => [r.code, r]))
 
     const adminUsername = process.env.INIT_ADMIN_USERNAME || 'admin'
-    const adminPassword = process.env.INIT_ADMIN_PASSWORD || '123456'
     const adminNickname = process.env.INIT_ADMIN_NICKNAME || '系统管理员'
-
-    for (const def of USER_SEED) {
-      const userRoles = def.roles.map((code) => roleMap.get(code)).filter(Boolean) as Role[]
-      const user = this.userRepo.create({
-        username: def.username === 'admin' ? adminUsername : def.username,
-        password: await hashPassword(def.username === 'admin' ? adminPassword : def.password),
-        nickname: def.username === 'admin' ? adminNickname : def.nickname,
-        email: null,
-        phone: null,
-        status: 1,
-        remark: '系统初始化账号',
-        roles: userRoles,
-      })
-      await this.userRepo.save(user)
+    const explicitPassword = process.env.INIT_ADMIN_PASSWORD
+    let adminPassword: string
+    let generated = false
+    if (explicitPassword !== undefined && explicitPassword !== '') {
+      const policyError = validatePasswordStrength(explicitPassword, adminUsername)
+      if (policyError) {
+        throw new Error(`INIT_ADMIN_PASSWORD 不符合密码策略：${policyError}`)
+      }
+      adminPassword = explicitPassword
+    } else {
+      adminPassword = generateStrongPassword(16, adminUsername)
+      generated = true
     }
-    this.logger.log(`已初始化用户 ${await this.userRepo.count()} 个`)
+
+    const adminRole = roleMap.get('admin')
+    const user = this.userRepo.create({
+      username: adminUsername,
+      password: await hashPassword(adminPassword),
+      nickname: adminNickname,
+      email: null,
+      phone: null,
+      status: 1,
+      remark: '系统初始化账号',
+      mustChangePassword: 1,
+      failedLoginAttempts: 0,
+      lockedUntil: null,
+      roles: adminRole ? [adminRole] : [],
+    })
+    await this.userRepo.save(user)
+    this.logger.log(`已初始化管理员账号 ${adminUsername}（首次登录需修改密码，不再创建演示账号）`)
+    if (generated) {
+      this.logger.log('================ 初始管理员账号（仅本次启动显示一次） ================')
+      this.logger.log(`用户名：${adminUsername}`)
+      this.logger.log(`初始随机密码：${adminPassword}`)
+      this.logger.log('请立即登录并按提示修改密码；该密码不会写入数据库或文件，重启后不再显示。')
+      this.logger.log('====================================================================')
+    }
   }
 
   /**

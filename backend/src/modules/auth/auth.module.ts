@@ -1,11 +1,16 @@
 import { Global, Module } from '@nestjs/common'
-import { ConfigModule, ConfigService } from '@nestjs/config'
 import { JwtModule } from '@nestjs/jwt'
 import { TypeOrmModule } from '@nestjs/typeorm'
 import { User } from '../../entities/user.entity'
 import { Company } from '../../entities/company.entity'
 import { UserCompany } from '../../entities/user-company.entity'
+import { SysLoginLog } from '../../entities/sys-login-log.entity'
+import { SysAuthSession } from '../../entities/sys-auth-session.entity'
+import { SysLoginIpGuard } from '../../entities/sys-login-ip-guard.entity'
 import { AuthService } from './auth.service'
+import { AuthIdentityService } from './auth-identity.service'
+import { LoginIpGuardService } from './login-ip-guard.service'
+import { TotpService } from './totp.service'
 import { AuthController } from './auth.controller'
 import { JwtStrategy } from './jwt.strategy'
 import { getJwtExpiresIn, getJwtSecret } from '../../config/jwt.config'
@@ -13,21 +18,19 @@ import { getJwtExpiresIn, getJwtSecret } from '../../config/jwt.config'
 @Global()
 @Module({
   imports: [
-    TypeOrmModule.forFeature([User, Company, UserCompany]),
+    TypeOrmModule.forFeature([User, Company, UserCompany, SysLoginLog, SysAuthSession, SysLoginIpGuard]),
     JwtModule.registerAsync({
       global: true,
-      imports: [ConfigModule],
-      inject: [ConfigService],
-      useFactory: (config: ConfigService) => ({
-        secret: config.get<string>('JWT_SECRET') || getJwtSecret(),
+      useFactory: () => ({
+        secret: getJwtSecret(),
         signOptions: {
-          expiresIn: (config.get<string>('JWT_EXPIRES_IN') || getJwtExpiresIn()) as any,
+          expiresIn: getJwtExpiresIn() as any,
         },
       }),
     }),
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtStrategy],
-  exports: [AuthService, JwtModule],
+  providers: [AuthService, AuthIdentityService, LoginIpGuardService, TotpService, JwtStrategy],
+  exports: [AuthService, AuthIdentityService, LoginIpGuardService, TotpService, JwtModule],
 })
 export class AuthModule {}

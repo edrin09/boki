@@ -67,6 +67,112 @@ export class CashFlow extends BaseEntity {
 
   @Column({ length: 200, nullable: true })
   remark: string | null
+
+  /** CB-05：资金单据独立审核状态：draft 草稿 / approved 已审核（与凭证审核解耦） */
+  @Column({ length: 20, default: 'draft', comment: '审核状态：draft/approved' })
+  status: string
+
+  @Column({ name: 'approved_by', type: 'varchar', nullable: true, comment: '审核人ID' })
+  approvedBy: string | null
+
+  @Column({ name: 'approved_by_name', length: 50, nullable: true, comment: '审核人姓名' })
+  approvedByName: string | null
+
+  @Column({ name: 'approved_at', type: 'datetime', nullable: true, comment: '审核时间' })
+  approvedAt: Date | null
+}
+
+/** 逐笔勾对匹配目标类型：凭证 / 资金单据 */
+export type BankReconcileTargetType = 'voucher' | 'cash_flow'
+
+/**
+ * 银行流水逐笔勾对匹配记录（CB-01）
+ * 一条流水可匹配多张凭证/资金单据（一对多分拆匹配），合计金额不得超过流水金额。
+ */
+@Entity('fin_bank_reconcile_match')
+@Index('idx_bank_match_company', ['companyId'])
+@Index('idx_bank_match_stmt', ['stmtRowId'])
+@Index('idx_bank_match_target', ['targetType', 'targetId'])
+@Index('uk_bank_match_stmt_target', ['companyId', 'stmtRowId', 'targetType', 'targetId'], { unique: true })
+export class BankReconcileMatch extends BaseEntity {
+  @Column({ name: 'company_id', type: 'varchar', length: 36, default: '' })
+  companyId: string
+
+  @Column({ name: 'bank_account_id', type: 'varchar' })
+  bankAccountId: string
+
+  @Column({ name: 'stmt_row_id', type: 'varchar' })
+  stmtRowId: string
+
+  @Column({ name: 'target_type', length: 20, comment: '匹配目标类型：voucher/cash_flow' })
+  targetType: BankReconcileTargetType | string
+
+  @Column({ name: 'target_id', type: 'varchar', length: 36 })
+  targetId: string
+
+  @Column({ name: 'matched_amount', type: 'decimal', precision: 18, scale: 2, default: 0, transformer: decimalTransformer })
+  matchedAmount: number
+
+  @Column({ name: 'matched_by', type: 'varchar', nullable: true })
+  matchedBy: string | null
+
+  @Column({ name: 'matched_by_name', length: 50, nullable: true })
+  matchedByName: string | null
+
+  @Column({ name: 'matched_at', type: 'datetime', nullable: true })
+  matchedAt: Date | null
+
+  @Column({ length: 200, nullable: true })
+  remark: string | null
+}
+
+/** 未达账项四类口径（GAP-09） */
+export const BANK_OUTSTANDING_TYPES = [
+  'enterprise_received_bank_not',
+  'enterprise_paid_bank_not',
+  'bank_received_enterprise_not',
+  'bank_paid_enterprise_not',
+] as const
+
+export type BankOutstandingType = (typeof BANK_OUTSTANDING_TYPES)[number]
+
+/**
+ * 银行存款余额调节表未达账项（GAP-09）
+ * 金额一律正数，增减方向由 type 决定。
+ */
+@Entity('fin_bank_outstanding_item')
+@Index('idx_bank_outstanding_company', ['companyId'])
+@Index('idx_bank_outstanding_account', ['bankAccountId'])
+export class BankOutstandingItem extends BaseEntity {
+  @Column({ name: 'company_id', type: 'varchar', length: 36, default: '' })
+  companyId: string
+
+  @Column({ name: 'bank_account_id', type: 'varchar' })
+  bankAccountId: string
+
+  @Column({
+    length: 40,
+    comment: 'enterprise_received_bank_not/enterprise_paid_bank_not/bank_received_enterprise_not/bank_paid_enterprise_not',
+  })
+  type: BankOutstandingType | string
+
+  @Column({ name: 'biz_date', type: 'date', comment: '业务日期' })
+  bizDate: string
+
+  @Column({ type: 'decimal', precision: 18, scale: 2, default: 0, transformer: decimalTransformer, comment: '金额（正数）' })
+  amount: number
+
+  @Column({ length: 200, default: '', comment: '摘要' })
+  summary: string
+
+  @Column({ length: 200, nullable: true })
+  remark: string | null
+
+  @Column({ name: 'created_by', type: 'varchar', nullable: true })
+  createdBy: string | null
+
+  @Column({ name: 'created_by_name', length: 50, nullable: true })
+  createdByName: string | null
 }
 
 /** 往来核销记录 */
@@ -117,6 +223,67 @@ export class WriteOff extends BaseEntity {
   createdByName: string | null
 
   @Column({ length: 200, nullable: true })
+  remark: string | null
+
+  /** 状态：posted 有效 / voided 已作废（作废不物理删除，明细保留） */
+  @Index('idx_write_off_status')
+  @Column({ length: 20, default: 'posted', comment: '状态：posted 有效 / voided 已作废' })
+  status: string
+
+  @Column({ name: 'voided_at', type: 'datetime', nullable: true })
+  voidedAt: Date | null
+
+  @Column({ name: 'voided_by', type: 'varchar', nullable: true })
+  voidedBy: string | null
+
+  @Column({ name: 'voided_by_name', length: 50, nullable: true })
+  voidedByName: string | null
+
+  @Column({ name: 'void_reason', length: 200, nullable: true })
+  voidReason: string | null
+}
+
+/**
+ * 核销明细（CB-11）：记录一笔核销在各未结项上的分摊
+ * - source_type = voucher_entry：source_entry_id 指向被核销的应收/应付分录（fin_voucher_entry.id）
+ * - source_type = legacy：无法归集到具体分录的核销金额（如只有期初余额、历史核销无明细）
+ */
+@Entity('fin_write_off_detail')
+@Index('idx_write_off_detail_company_writeoff', ['companyId', 'writeOffId'])
+@Index('idx_write_off_detail_company_entry', ['companyId', 'sourceEntryId'])
+@Index('idx_write_off_detail_company_partner', ['companyId', 'partnerId'])
+export class WriteOffDetail extends BaseEntity {
+  @Column({ name: 'company_id', type: 'varchar', length: 36, default: '' })
+  companyId: string
+
+  @Column({ name: 'write_off_id', type: 'varchar', comment: '核销主记录ID' })
+  writeOffId: string
+
+  @Column({ name: 'partner_id', type: 'varchar', nullable: true, comment: '往来单位ID' })
+  partnerId: string | null
+
+  @Column({ name: 'source_type', length: 20, default: 'voucher_entry', comment: '来源类型：voucher_entry/legacy' })
+  sourceType: string
+
+  @Column({ name: 'source_entry_id', type: 'varchar', nullable: true, comment: '来源分录ID fin_voucher_entry.id' })
+  sourceEntryId: string | null
+
+  @Column({ name: 'source_voucher_id', type: 'varchar', nullable: true, comment: '来源凭证ID' })
+  sourceVoucherId: string | null
+
+  @Column({ name: 'source_voucher_no', type: 'int', nullable: true, comment: '来源凭证号快照' })
+  sourceVoucherNo: number | null
+
+  @Column({ name: 'source_biz_date', type: 'date', nullable: true, comment: '来源业务日期快照' })
+  sourceBizDate: string | null
+
+  @Column({ name: 'source_amount', type: 'decimal', precision: 18, scale: 2, default: 0, transformer: decimalTransformer, comment: '来源未结项原始金额快照' })
+  sourceAmount: number
+
+  @Column({ name: 'written_off_amount', type: 'decimal', precision: 18, scale: 2, default: 0, transformer: decimalTransformer, comment: '本次核销金额' })
+  writtenOffAmount: number
+
+  @Column({ length: 200, nullable: true, comment: '备注' })
   remark: string | null
 }
 
@@ -184,6 +351,8 @@ export const BankStmtStatus = {
 /**
  * 银行流水行（对账单导入）
  * 一行流水 = 一条银行账户资金变动。入账复用现金银行单据链路生成凭证。
+ * CB-03：字段按银行视角命名——bankOut = 银行支出（资金流出），bankIn = 银行收入（资金流入），
+ * 与会计借贷视角相反（会计上收入记银行存款借方、支出记贷方）；对外 VO 统一给 direction/正数 amount。
  */
 @Entity('fin_bank_stmt_row')
 @Index('idx_bank_stmt_company', ['companyId'])
@@ -213,11 +382,11 @@ export class BankStmtRow extends BaseEntity {
   @Column({ name: 'flow_no', length: 50, nullable: true, comment: '银行流水号' })
   flowNo: string | null
 
-  @Column({ type: 'decimal', precision: 18, scale: 2, default: 0, transformer: decimalTransformer, comment: '支出（借方发生额）' })
-  debit: number
+  @Column({ name: 'bank_out', type: 'decimal', precision: 18, scale: 2, default: 0, transformer: decimalTransformer, comment: '银行支出（资金流出）' })
+  bankOut: number
 
-  @Column({ type: 'decimal', precision: 18, scale: 2, default: 0, transformer: decimalTransformer, comment: '收入（贷方发生额）' })
-  credit: number
+  @Column({ name: 'bank_in', type: 'decimal', precision: 18, scale: 2, default: 0, transformer: decimalTransformer, comment: '银行收入（资金流入）' })
+  bankIn: number
 
   @Column({ type: 'decimal', precision: 18, scale: 2, nullable: true, transformer: decimalTransformer, comment: '账户余额' })
   balance: number | null

@@ -73,6 +73,32 @@ export class Employee extends BaseEntity {
   })
   baseSalary: number
 
+  @Column({
+    name: 'special_additional_deduction',
+    type: 'decimal',
+    precision: 18,
+    scale: 2,
+    default: 0,
+    transformer: decimalTransformer,
+    comment: '月度专项附加扣除合计',
+  })
+  specialAdditionalDeduction: number
+
+  @Column({ name: 'social_region', length: 100, nullable: true, comment: '参保地' })
+  socialRegion: string | null
+
+  @Column({ name: 'social_base', type: 'decimal', precision: 18, scale: 2, default: 0, transformer: decimalTransformer, comment: '社保缴费基数（0 按基本工资）' })
+  socialBase: number
+
+  @Column({ name: 'fund_base', type: 'decimal', precision: 18, scale: 2, default: 0, transformer: decimalTransformer, comment: '公积金缴费基数（0 按基本工资）' })
+  fundBase: number
+
+  @Column({ name: 'social_insurance_enabled', type: 'int', default: 1, comment: '是否缴纳社保：1 是 0 否' })
+  socialInsuranceEnabled: number
+
+  @Column({ name: 'fund_enabled', type: 'int', default: 1, comment: '是否缴纳公积金：1 是 0 否' })
+  fundEnabled: number
+
   @Column({ name: 'bank_name', length: 100, nullable: true, comment: '开户行' })
   bankName: string | null
 
@@ -188,6 +214,12 @@ export class ExpenseClaim extends BaseEntity {
 
   @Column({ length: 200, nullable: true })
   remark: string | null
+
+  @Column({ name: 'approval_steps', type: 'text', nullable: true, comment: '审批链快照 JSON（首次审批时懒初始化）' })
+  approvalSteps: string | null
+
+  @Column({ name: 'approval_step', type: 'int', default: 0, comment: '当前审批步骤（已通过的步骤数）' })
+  approvalStep: number
 }
 
 /**
@@ -505,6 +537,59 @@ export class PayrollItem extends BaseEntity {
   })
   tax: number
 
+  @Column({ name: 'tax_mode', length: 10, default: 'auto', comment: '个税模式：auto 自动累计预扣 / manual 手工' })
+  taxMode: string
+
+  @Column({ name: 'social_mode', length: 10, default: 'auto', comment: '社保模式：auto 自动按基数比例 / manual 手工覆盖' })
+  socialMode: string
+
+  @Column({ name: 'fund_mode', length: 10, default: 'auto', comment: '公积金模式：auto 自动 / manual 手工覆盖' })
+  fundMode: string
+
+  @Column({
+    name: 'special_deduction',
+    type: 'decimal',
+    precision: 18,
+    scale: 2,
+    default: 0,
+    transformer: decimalTransformer,
+    comment: '本月专项附加扣除',
+  })
+  specialDeduction: number
+
+  @Column({
+    name: 'cum_taxable_income',
+    type: 'decimal',
+    precision: 18,
+    scale: 2,
+    default: 0,
+    transformer: decimalTransformer,
+    comment: '累计应纳税所得额',
+  })
+  cumTaxableIncome: number
+
+  @Column({
+    name: 'cum_tax',
+    type: 'decimal',
+    precision: 18,
+    scale: 2,
+    default: 0,
+    transformer: decimalTransformer,
+    comment: '累计应预扣税额',
+  })
+  cumTax: number
+
+  @Column({
+    name: 'cum_tax_paid',
+    type: 'decimal',
+    precision: 18,
+    scale: 2,
+    default: 0,
+    transformer: decimalTransformer,
+    comment: '累计已预扣税额（含本期）',
+  })
+  cumTaxPaid: number
+
   @Column({
     name: 'other_deduct',
     type: 'decimal',
@@ -644,6 +729,12 @@ export class Loan extends BaseEntity {
 
   @Column({ length: 200, nullable: true })
   remark: string | null
+
+  @Column({ name: 'approval_steps', type: 'text', nullable: true, comment: '审批链快照 JSON（首次审批时懒初始化）' })
+  approvalSteps: string | null
+
+  @Column({ name: 'approval_step', type: 'int', default: 0, comment: '当前审批步骤（已通过的步骤数）' })
+  approvalStep: number
 }
 
 /**

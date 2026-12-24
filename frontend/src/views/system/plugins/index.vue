@@ -89,7 +89,14 @@
         </el-table-column>
         <el-table-column label="操作" width="230" fixed="right">
           <template #default="{ row }">
-            <el-button v-if="hasUpdate(row.manifest.id)" link type="warning" @click="onInstall(row.manifest.id)">
+            <el-button
+              v-if="hasUpdate(row.manifest.id)"
+              link
+              type="warning"
+              :loading="installingId === row.manifest.id"
+              :disabled="installingId !== null && installingId !== row.manifest.id"
+              @click="onInstall(row.manifest.id)"
+            >
               更新
             </el-button>
             <el-button v-if="row.enabled" link type="warning" @click="onDisable(row)">
@@ -163,10 +170,24 @@
             </el-table-column>
             <el-table-column label="操作" width="140" fixed="right">
               <template #default="{ row }">
-                <el-button v-if="!row.installed" link type="primary" @click="onInstall(row.manifest.id)">
+                <el-button
+                  v-if="!row.installed"
+                  link
+                  type="primary"
+                  :loading="installingId === row.manifest.id"
+                  :disabled="installingId !== null && installingId !== row.manifest.id"
+                  @click="onInstall(row.manifest.id)"
+                >
                   安装
                 </el-button>
-                <el-button v-else-if="row.hasUpdate" link type="warning" @click="onInstall(row.manifest.id)">
+                <el-button
+                  v-else-if="row.hasUpdate"
+                  link
+                  type="warning"
+                  :loading="installingId === row.manifest.id"
+                  :disabled="installingId !== null && installingId !== row.manifest.id"
+                  @click="onInstall(row.manifest.id)"
+                >
                   更新
                 </el-button>
                 <span v-else class="muted">已是最新</span>
@@ -197,6 +218,8 @@ const tab = ref<'installed' | 'market'>('installed')
 const loading = ref(false)
 const installed = ref<InstalledPlugin[]>([])
 const restartRequired = ref(false)
+/** 正在安装/更新的插件 id（大包安装耗时长，用它禁用重复点击并显示 loading） */
+const installingId = ref<string | null>(null)
 
 // 远程插件市场（boki-market 独立服务端）——唯一来源
 const remoteCatalog = ref<RemoteMarketCatalog | null>(null)
@@ -305,8 +328,13 @@ async function onInstall(id: string): Promise<void> {
     ElMessage.error(`插件市场中没有 ${id}，无法安装或更新`)
     return
   }
+  if (installingId.value !== null) {
+    ElMessage.warning('已有插件正在安装，请等待完成后再操作')
+    return
+  }
 
   // 收费插件先弹授权码输入（授权码只作下载参数，不落盘）
+  let licenseKey: string | undefined
   if (row.price && row.price > 0) {
     const { value } = await ElMessageBox.prompt(
       `插件「${row.manifest.name}」需要授权码后才能下载安装`,
@@ -314,22 +342,38 @@ async function onInstall(id: string): Promise<void> {
       { type: 'info', inputPlaceholder: 'v1.xxxx.yyyy' },
     ).catch(() => ({ value: null as string | null }))
     if (!value) return
-    const result = await pluginApi.remoteInstall(id, value)
-    const list = result.installed?.length ? `（含依赖：${result.installed.join(', ')}）` : ''
-    afterAction(`插件 ${id} 安装完成${list}`)
-    return
+    licenseKey = value
+  } else {
+    const deps = hardDeps(row.manifest)
+    const extra = deps.length ? `\n依赖：${deps.join(', ')}（缺失时自动安装）` : ''
+    try {
+      await ElMessageBox.confirm(
+        `确定安装插件「${row.manifest.name}」？${extra}\n安装后需重启后端生效。`,
+        '安装插件',
+        { type: 'info' },
+      )
+    } catch {
+      return
+    }
   }
 
-  const deps = hardDeps(row.manifest)
-  const extra = deps.length ? `\n依赖：${deps.join(', ')}（缺失时自动安装）` : ''
-  await ElMessageBox.confirm(
-    `确定安装插件「${row.manifest.name}」？${extra}\n安装后需重启后端生效。`,
-    '安装插件',
-    { type: 'info' },
-  )
-  const result = await pluginApi.remoteInstall(id)
-  const list = result.installed?.length ? `（含依赖：${result.installed.join(', ')}）` : ''
-  afterAction(`插件 ${id} 安装完成${list}`)
+  // 大插件（如语音助手 120MB+）下载需要数分钟，期间给出常驻提示，避免误以为卡死
+  installingId.value = id
+  const hint = ElMessage({
+    type: 'info',
+    duration: 0,
+    message: `正在下载安装「${row.manifest.name}」，插件包较大时可能需要几分钟，请勿关闭页面…`,
+  })
+  try {
+    const result = await pluginApi.remoteInstall(id, licenseKey)
+    const list = result.installed?.length ? `（含依赖：${result.installed.join(', ')}）` : ''
+    afterAction(`插件 ${id} 安装完成${list}`)
+  } catch {
+    // 失败原因已由 http 拦截器统一提示，这里只负责复位状态
+  } finally {
+    hint.close()
+    installingId.value = null
+  }
 }
 
 async function onEnable(row: InstalledPlugin): Promise<void> {

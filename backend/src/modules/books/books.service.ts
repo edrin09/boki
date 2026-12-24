@@ -1,4 +1,9 @@
 import { Injectable } from '@nestjs/common'
+import { InjectDataSource } from '@nestjs/typeorm'
+import { DataSource } from 'typeorm'
+import { Company } from '../../entities/company.entity'
+import { BusinessPdfService, PdfColumn } from '../../common/pdf/business-pdf.service'
+import { requireCompanyId } from '../../common/company/company-context'
 import { BadRequestException, NotFoundException } from '@nestjs/common'
 import { Account } from '../../entities/account.entity'
 import { Voucher } from '../../entities/voucher.entity'
@@ -13,7 +18,9 @@ import { toCents, fromCents } from '../../common/utils/money.util'
 import { currentPeriod, periodToYear, yearStartDate } from '../../common/utils/date.util'
 import { CompanyScopedRepository } from '../../common/company/company.repository'
 import { InjectCompanyRepo } from '../../common/company/company-repo.decorator'
-import type { BooksQueryDto, LedgerQueryDto } from './dto/books.dto'
+import { DataScopeService, DataScopeFilter } from '../../common/company/data-scope.service'
+import { AuxValueService, CORE_AUX_FIELDS, AuxMap } from '../aux/aux-value.service'
+import type { BooksQueryDto, LedgerQueryDto, SummaryQueryDto, AuxBalanceQueryDto } from './dto/books.dto'
 import {
   AmountSet,
   BalanceEntryRow,
@@ -63,6 +70,41 @@ interface EntryWithVoucher {
   word: string
   voucherNo: number
   status: string
+  aux?: AuxMap
+  auxNames?: Record<string, string>
+}
+
+/** 年初数比对单行（IB-08） */
+export interface YearBeginCompareRow {
+  accountId: string
+  code: string
+  name: string
+  beginDebit: number
+  beginCredit: number
+  prevCloseDebit: number
+  prevCloseCredit: number
+  diffDebit: number
+  diffCredit: number
+  matched: boolean
+}
+
+/** 年初数比对结果（IB-08） */
+export interface YearBeginCompareResult {
+  comparable: boolean
+  fiscalYear: number
+  prevFiscalYear: number
+  rows: YearBeginCompareRow[]
+  /** 不匹配科目数（仅 comparable=true 时返回） */
+  mismatched?: number
+  /** 借贷合计（仅 comparable=true 时返回） */
+  totals?: {
+    beginDebit: number
+    beginCredit: number
+    prevCloseDebit: number
+    prevCloseCredit: number
+    diffDebit: number
+    diffCredit: number
+  }
 }
 
 /** 取数范围 */
@@ -77,9 +119,64 @@ export interface BalanceOptions {
   includeUnapproved?: boolean
   excludeClosing?: boolean
   accountId?: string
+  /** IC-10：显式数据范围（内部调用可传；缺省按当前请求实时解析） */
+  dataScope?: DataScopeFilter
 }
 
 const TOTAL_KEYS = ['openingDebit', 'openingCredit', 'periodDebit', 'periodCredit', 'closingDebit', 'closingCredit'] as const
+
+/** 辅助核算组合键：按维度 code 排序拼接，仅包含有值的维度 */
+const auxKeyOf = (aux: AuxMap | undefined | null): string => {
+  const parts = Object.entries(aux ?? {})
+    .filter(([, ref]) => Boolean(ref?.valueId))
+    .map(([code, ref]) => `${code}=${ref.valueId}`)
+    .sort()
+  return parts.length ? parts.join('|') : '-'
+}
+const auxIdsOf = (aux: AuxMap | undefined | null): Record<string, string> => {
+  const out: Record<string, string> = {}
+  for (const [code, ref] of Object.entries(aux ?? {})) if (ref?.valueId) out[code] = ref.valueId
+  return out
+}
+
+/** 通用维度过滤：兼容旧四维参数，并支持任意已注册维度（aux=code:valueId） */
+const buildAuxFilter = (query: {
+  partnerIds?: string[]
+  departmentIds?: string[]
+  projectIds?: string[]
+  employeeIds?: string[]
+  aux?: string[]
+}): Map<string, Set<string>> => {
+  const auxFilter = new Map<string, Set<string>>()
+  const addAuxFilter = (code: string, ids: string[] | undefined) => {
+    if (!code || !ids?.length) return
+    const set = auxFilter.get(code) ?? new Set<string>()
+    for (const id of ids) if (id) set.add(String(id))
+    if (set.size) auxFilter.set(code, set)
+  }
+  addAuxFilter('partner', query.partnerIds)
+  addAuxFilter('department', query.departmentIds)
+  addAuxFilter('project', query.projectIds)
+  addAuxFilter('employee', query.employeeIds)
+  for (const raw of query.aux ?? []) {
+    const text = String(raw ?? '')
+    const idx = text.indexOf(':')
+    if (idx <= 0) continue
+    addAuxFilter(text.slice(0, idx).trim(), [text.slice(idx + 1).trim()])
+  }
+  return auxFilter
+};
+
+const matchesAuxFilter = (
+  aux: Record<string, { valueId?: string }> | undefined | null,
+  filter: Map<string, Set<string>>,
+): boolean => {
+  for (const [code, ids] of filter) {
+    const valueId = aux?.[code]?.valueId
+    if (!valueId || !ids.has(String(valueId))) return false
+  }
+  return true
+}
 
 @Injectable()
 export class BooksService {
@@ -93,6 +190,10 @@ export class BooksService {
     @InjectCompanyRepo(Department) private readonly deptRepo: CompanyScopedRepository<Department>,
     @InjectCompanyRepo(Project) private readonly projectRepo: CompanyScopedRepository<Project>,
     @InjectCompanyRepo(Employee) private readonly employeeRepo: CompanyScopedRepository<Employee>,
+    private readonly dataScope: DataScopeService,
+    private readonly pdf: BusinessPdfService,
+    @InjectDataSource() private readonly dataSource: DataSource,
+    private readonly auxValue: AuxValueService,
   ) {}
 
   // ==================== 公共计算内核 ====================
@@ -125,17 +226,29 @@ export class BooksService {
     if (fiscalYear * 100 + 1 > startPeriod) fiscalYear = periodToYear(startPeriod)
     const yearStart = fiscalYear * 100 + 1
 
+    // IC-10：部门数据范围按分录 departmentId 过滤；all 用户 scopedDeptIds=undefined，结果完全不变
+    const scope = options.dataScope ?? (await this.dataScope.resolveCurrent())
+    const scopedDeptIds = scope.all ? undefined : scope.departmentIds
+
     const accounts = await this.accountRepo.find({ order: { code: 'ASC' } })
 
-    const initialRows = await this.initialBalanceRepo.find({ where: { fiscalYear } })
+    const initialRows = (await this.initialBalanceRepo.find({ where: { fiscalYear } })).filter(
+      (r) =>
+        scopedDeptIds === undefined ||
+        (!!r.departmentId && scopedDeptIds.includes(r.departmentId)),
+    )
 
-    const entries = await this.loadEntriesWithVoucher({
-      accountId: options.accountId,
-      fromPeriod: yearStart,
-      toPeriod: endPeriod,
-      includeUnapproved: options.includeUnapproved,
-      excludeClosing: options.excludeClosing,
-    })
+    const entries =
+      scopedDeptIds !== undefined && scopedDeptIds.length === 0
+        ? []
+        : await this.loadEntriesWithVoucher({
+            accountId: options.accountId,
+            fromPeriod: yearStart,
+            toPeriod: endPeriod,
+            includeUnapproved: options.includeUnapproved,
+            excludeClosing: options.excludeClosing,
+            departmentIds: scopedDeptIds,
+          })
 
     const balances = aggregateBalances(
       accounts.map((a) => ({ id: a.id, parentId: a.parentId, direction: a.direction })),
@@ -145,6 +258,119 @@ export class BooksService {
     )
 
     return { balances, accounts, startPeriod, endPeriod, fiscalYear }
+  }
+
+  /**
+   * 年初数比对（IB-08）：本年「期初余额」vs 上年「年末余额」，逐末级科目核对。
+   *
+   * 口径：本年年初取 fin_initial_balance 该年度行（按借贷方向分列求和）；
+   * 上年年末取 getBalances 在「上年 1 月 → 上年 12 月」区间的期末列 closeDebit/closeCredit。
+   * 只比末级科目——父级由 aggregateBalances 自动汇总，参与比对会重复计算。
+   *
+   * 上年整年没有任何期初、也没有任何已审核凭证时，本接口没有可比对象，
+   * 返回 comparable=false 而不是报错：新建账套第一年就是这种情况。
+   */
+  async compareYearBegin(fiscalYear: number): Promise<YearBeginCompareResult> {
+    const year = Number(fiscalYear)
+    if (!Number.isInteger(year) || year < 1900 || year > 2999) {
+      throw new BadRequestException('会计年度不合法')
+    }
+    const prevYear = year - 1
+
+    const accounts = await this.accountRepo.find({ order: { code: 'ASC' } })
+    const leafAccounts = accounts.filter((a) => a.isLeaf)
+
+    const [beginRows, prevHasData] = await Promise.all([
+      this.initialBalanceRepo.find({ where: { fiscalYear: year } }),
+      this.yearHasData(prevYear),
+    ])
+
+    if (!prevHasData) {
+      return { comparable: false, fiscalYear: year, prevFiscalYear: prevYear, rows: [] }
+    }
+
+    // 本年年初：期初余额表按方向拆借贷两列
+    const beginDebit = new Map<string, number>()
+    const beginCredit = new Map<string, number>()
+    for (const row of beginRows) {
+      const cents = toCents(row.amount)
+      const target = row.direction === BalanceDirection.DEBIT ? beginDebit : beginCredit
+      target.set(row.accountId, (target.get(row.accountId) ?? 0) + cents)
+    }
+
+    // 上年年末：整年区间取期末列（closeDebit/closeCredit 已是净额拆列，不会借贷同挂）
+    const prev = await this.getBalances({
+      fiscalYear: prevYear,
+      startPeriod: prevYear * 100 + 1,
+      endPeriod: prevYear * 100 + 12,
+    })
+
+    const rows: YearBeginCompareRow[] = []
+    const totals = { beginDebit: 0, beginCredit: 0, prevCloseDebit: 0, prevCloseCredit: 0 }
+    for (const account of leafAccounts) {
+      const set = prev.balances.get(account.id)
+      const bd = beginDebit.get(account.id) ?? 0
+      const bc = beginCredit.get(account.id) ?? 0
+      const pd = set?.closeDebit ?? 0
+      const pc = set?.closeCredit ?? 0
+      if (bd === 0 && bc === 0 && pd === 0 && pc === 0) continue
+
+      const diffDebit = bd - pd
+      const diffCredit = bc - pc
+      rows.push({
+        accountId: account.id,
+        code: account.code,
+        name: account.fullName || account.name,
+        beginDebit: fromCents(bd),
+        beginCredit: fromCents(bc),
+        prevCloseDebit: fromCents(pd),
+        prevCloseCredit: fromCents(pc),
+        diffDebit: fromCents(diffDebit),
+        diffCredit: fromCents(diffCredit),
+        matched: diffDebit === 0 && diffCredit === 0,
+      })
+      totals.beginDebit += bd
+      totals.beginCredit += bc
+      totals.prevCloseDebit += pd
+      totals.prevCloseCredit += pc
+    }
+
+    return {
+      comparable: true,
+      fiscalYear: year,
+      prevFiscalYear: prevYear,
+      rows,
+      mismatched: rows.filter((r) => !r.matched).length,
+      totals: {
+        beginDebit: fromCents(totals.beginDebit),
+        beginCredit: fromCents(totals.beginCredit),
+        prevCloseDebit: fromCents(totals.prevCloseDebit),
+        prevCloseCredit: fromCents(totals.prevCloseCredit),
+        diffDebit: fromCents(totals.beginDebit - totals.prevCloseDebit),
+        diffCredit: fromCents(totals.beginCredit - totals.prevCloseCredit),
+      },
+    }
+  }
+
+  /** 该会计年度是否有可比数据：存在期初余额行，或存在已审核凭证分录 */
+  private async yearHasData(fiscalYear: number): Promise<boolean> {
+    const initialCount = await this.initialBalanceRepo.count({ where: { fiscalYear } })
+    if (initialCount > 0) return true
+    const raw = await this.entryRepo
+      .createQueryBuilder('e')
+      .innerJoin(
+        Voucher,
+        'v',
+        'v.id = e.voucherId AND v.company_id = e.company_id AND v.deleted_at IS NULL',
+      )
+      .select('COUNT(1)', 'cnt')
+      .where('v.period >= :from AND v.period <= :to', {
+        from: fiscalYear * 100 + 1,
+        to: fiscalYear * 100 + 12,
+      })
+      .andWhere('v.status = :status', { status: VoucherStatus.POSTED })
+      .getRawOne<{ cnt: number | string }>()
+    return Number(raw?.cnt ?? 0) > 0
   }
 
   /** 兼容旧调用点：余额表/总账/试算平衡共用 */
@@ -168,12 +394,18 @@ export class BooksService {
     toPeriod: number
     includeUnapproved?: boolean
     excludeClosing?: boolean
+    /** IC-10：限定分录 departmentId 在允许集合内（undefined 表示不限） */
+    departmentIds?: string[]
   }): Promise<EntryWithVoucher[]> {
+    if (params.departmentIds && params.departmentIds.length === 0) return []
     const joinConditions = [
       'v.id = e.voucherId',
       'v.company_id = e.company_id',
       'v.period >= :fromPeriod',
       'v.period <= :toPeriod',
+      // 软删除的凭证不再计入账簿（VO-05/AU-02）。TypeORM 会给实体查询自动加
+      // deleted_at IS NULL，但这里 join 条件是自己拼的字符串，必须显式写。
+      'v.deleted_at IS NULL',
     ]
     if (params.includeUnapproved) {
       joinConditions.push('v.status IN (:...statuses)')
@@ -189,6 +421,7 @@ export class BooksService {
       .createQueryBuilder('e')
       .innerJoin(Voucher, 'v', joinConditions.join(' AND '))
       .select([
+        'e.companyId AS companyId',
         'e.id AS id',
         'e.voucherId AS voucherId',
         'e.summary AS summary',
@@ -211,8 +444,8 @@ export class BooksService {
       .setParameters({
         fromPeriod: params.fromPeriod,
         toPeriod: params.toPeriod,
-        approvedStatus: VoucherStatus.APPROVED,
-        statuses: [VoucherStatus.APPROVED, VoucherStatus.DRAFT],
+        approvedStatus: VoucherStatus.POSTED,
+        statuses: [VoucherStatus.POSTED, VoucherStatus.APPROVED, VoucherStatus.DRAFT],
         closingSource: VoucherSource.CLOSING,
       })
       .orderBy('v.voucherDate', 'ASC')
@@ -221,9 +454,14 @@ export class BooksService {
       .addOrderBy('e.sort', 'ASC')
 
     if (params.accountId) qb.andWhere('e.accountId = :accountId', { accountId: params.accountId })
+    if (params.departmentIds) {
+      qb.andWhere('e.departmentId IN (:...departmentIds)', { departmentIds: params.departmentIds })
+    }
 
     const rows = await qb.getRawMany()
-    return rows as EntryWithVoucher[]
+    // 统一经辅助核算服务解析（纵表优先、旧四列回退），并镜像旧四列
+    const resolved = await this.auxValue.readEntries(rows as Array<Record<string, any>>)
+    return resolved as unknown as EntryWithVoucher[]
   }
 
   /** 将 cents 汇总值转换为元 */
@@ -265,18 +503,25 @@ export class BooksService {
     const account = await this.accountRepo.findOne({ where: { id: query.accountId } })
     if (!account) throw new NotFoundException('会计科目不存在')
 
+    const scope = await this.dataScope.resolveCurrent()
+    const scopedDeptIds = scope.all ? undefined : scope.departmentIds
     const { balances, startPeriod, endPeriod, fiscalYear } = await this.getBalances(query, {
       includeUnapproved: query.includeUnapproved,
       accountId: account.id,
+      dataScope: scope,
     })
     const accountSet = balances.get(account.id) ?? emptyAmount()
 
-    const entries = await this.loadEntriesWithVoucher({
+    const auxFilter = buildAuxFilter(query)
+    const allEntries = await this.loadEntriesWithVoucher({
       accountId: account.id,
       fromPeriod: startPeriod,
       toPeriod: endPeriod,
       includeUnapproved: query.includeUnapproved,
+      departmentIds: scopedDeptIds,
     })
+    const entries =
+      auxFilter.size > 0 ? allEntries.filter((e) => matchesAuxFilter(e.aux, auxFilter)) : allEntries
 
     const computed = computeRunningBalance(
       { direction: account.direction },
@@ -301,6 +546,9 @@ export class BooksService {
         partnerId: e.partnerId,
         departmentId: e.departmentId,
         projectId: e.projectId,
+        employeeId: e.employeeId ?? null,
+        aux: auxIdsOf(e.aux),
+        auxNames: e.auxNames ?? {},
         status: e.status,
       }
     })
@@ -346,45 +594,41 @@ export class BooksService {
     if (fiscalYear * 100 + 1 > startPeriod) fiscalYear = periodToYear(startPeriod)
     const yearStart = fiscalYear * 100 + 1
 
-    const dimensionFiltered = !!(
-      query.partnerIds?.length ||
-      query.departmentIds?.length ||
-      query.projectIds?.length ||
-      query.employeeIds?.length
-    )
+    const scope = await this.dataScope.resolveCurrent()
+    const scopedDeptIds = scope.all ? undefined : scope.departmentIds
 
-    const auxNames = await this.loadAuxNames()
+    const auxFilter = buildAuxFilter(query)
+    const dimensionFiltered = auxFilter.size > 0
 
-    const groupKey = (e: {
-      partnerId: string | null
-      departmentId: string | null
-      projectId: string | null
-      employeeId: string | null
-    }): string =>
-      `${e.partnerId ?? '-'}|${e.departmentId ?? '-'}|${e.projectId ?? '-'}|${e.employeeId ?? '-'}`
+    const groupKey = (e: { aux?: AuxMap }): string => auxKeyOf(e.aux)
 
     // 1) 期初：年度期初余额 + 期初基准到 startPeriod 之前的发生额
-    const initialRows = await this.initialBalanceRepo.find({
-      where: { fiscalYear, accountId: account.id },
-    })
+    const initialRaw = (
+      await this.initialBalanceRepo.find({
+        where: { fiscalYear, accountId: account.id },
+      })
+    )
+    const initialRows = (await this.auxValue.readInitialBalances(initialRaw)).filter(
+      (r) =>
+        scopedDeptIds === undefined ||
+        (!!r.departmentId && scopedDeptIds.includes(r.departmentId)) ||
+        (!!r.aux?.department?.valueId && scopedDeptIds.includes(r.aux.department.valueId)),
+    )
     const groups = new Map<
       string,
-      { openDebit: number; openCredit: number; periodDebit: number; periodCredit: number }
+      { aux: AuxMap; openDebit: number; openCredit: number; periodDebit: number; periodCredit: number }
     >()
-    const ensure = (key: string) => {
+    const ensure = (row: { aux?: AuxMap }) => {
+      const key = groupKey(row)
       if (!groups.has(key)) {
-        groups.set(key, { openDebit: 0, openCredit: 0, periodDebit: 0, periodCredit: 0 })
+        groups.set(key, { aux: row.aux ?? {}, openDebit: 0, openCredit: 0, periodDebit: 0, periodCredit: 0 })
       }
-      return groups.get(key)!
+      const g = groups.get(key)!
+      if (!Object.keys(g.aux).length && row.aux) g.aux = row.aux
+      return g
     }
     for (const row of initialRows) {
-      const key = groupKey({
-        partnerId: row.partnerId ?? null,
-        departmentId: row.departmentId ?? null,
-        projectId: row.projectId ?? null,
-        employeeId: row.employeeId ?? null,
-      })
-      const g = ensure(key)
+      const g = ensure(row)
       if (row.direction === BalanceDirection.DEBIT) g.openDebit += toCents(row.amount)
       else g.openCredit += toCents(row.amount)
     }
@@ -396,12 +640,13 @@ export class BooksService {
       fromPeriod,
       toPeriod: endPeriod,
       includeUnapproved: query.includeUnapproved,
+      departmentIds: scopedDeptIds,
     })
 
     const entriesInRange: EntryWithVoucher[] = []
     for (const e of entries) {
       const key = groupKey(e)
-      const g = ensure(key)
+      const g = ensure(e)
       if (e.period < startPeriod) {
         g.openDebit += toCents(e.debit)
         g.openCredit += toCents(e.credit)
@@ -416,27 +661,35 @@ export class BooksService {
     const list = Array.from(groups.entries())
       .filter(
         ([key, g]) =>
-          key !== '-|-|-|-' ||
+          key !== '-' ||
           g.openDebit ||
           g.openCredit ||
           g.periodDebit ||
           g.periodCredit,
       )
       .map(([key, g]) => {
-        const [partnerId, departmentId, projectId, employeeId] = key.split('|')
+        const aux = g.aux ?? {}
+        const partnerId = aux.partner?.valueId ?? null
+        const departmentId = aux.department?.valueId ?? null
+        const projectId = aux.project?.valueId ?? null
+        const employeeId = aux.employee?.valueId ?? null
+        const auxNames: Record<string, string> = {}
+        for (const [code, ref] of Object.entries(aux)) auxNames[code] = ref.valueName ?? ref.valueId
         const openColumns = splitBalanceColumns(g.openDebit, g.openCredit)
         const closeNet = g.openDebit - g.openCredit + g.periodDebit - g.periodCredit
         const closeColumns = splitBalanceColumns(closeNet, 0)
         return {
           key,
           partnerId: partnerId === '-' ? null : partnerId,
-          partnerName: partnerId === '-' ? null : auxNames.partner.get(partnerId) ?? null,
+          partnerName: aux.partner?.valueName ?? null,
           departmentId: departmentId === '-' ? null : departmentId,
-          departmentName: departmentId === '-' ? null : auxNames.department.get(departmentId) ?? null,
+          departmentName: aux.department?.valueName ?? null,
           projectId: projectId === '-' ? null : projectId,
-          projectName: projectId === '-' ? null : auxNames.project.get(projectId) ?? null,
+          projectName: aux.project?.valueName ?? null,
           employeeId: employeeId === '-' ? null : employeeId,
-          employeeName: employeeId === '-' ? null : auxNames.employee.get(employeeId) ?? null,
+          employeeName: aux.employee?.valueName ?? null,
+          aux: auxIdsOf(aux),
+          auxNames,
           openingDebit: this.toAmount(openColumns.debit),
           openingCredit: this.toAmount(openColumns.credit),
           periodDebit: this.toAmount(g.periodDebit),
@@ -447,20 +700,11 @@ export class BooksService {
         }
       })
       .filter((g) => {
-        if (!query.partnerIds?.length) return true
-        return !!g.partnerId && query.partnerIds.includes(g.partnerId)
-      })
-      .filter((g) => {
-        if (!query.departmentIds?.length) return true
-        return !!g.departmentId && query.departmentIds.includes(g.departmentId)
-      })
-      .filter((g) => {
-        if (!query.projectIds?.length) return true
-        return !!g.projectId && query.projectIds.includes(g.projectId)
-      })
-      .filter((g) => {
-        if (!query.employeeIds?.length) return true
-        return !!g.employeeId && query.employeeIds.includes(g.employeeId)
+        for (const [code, ids] of auxFilter) {
+          const valueId = g.aux?.[code]
+          if (!valueId || !ids.has(valueId)) return false
+        }
+        return true
       })
 
     // 3) 明细行归属分组并逐笔累计
@@ -616,6 +860,94 @@ export class BooksService {
 
   // ==================== 试算平衡表 ====================
 
+  /** GAP-10：账簿 PDF 打印（科目余额表 / 试算平衡表 / 总账），与报表共用排版引擎 */
+  async printPdf(
+    kind: string,
+    query: BooksQueryDto & { accountId?: string; accountIds?: string[]; template?: string },
+    operator?: { id?: string; nickname?: string },
+  ): Promise<{ buffer: Buffer; filename: string }> {
+    const companyId = requireCompanyId()
+    const company = await this.dataSource.getRepository(Company).findOne({ where: { id: companyId } })
+    const companyName = company?.name ?? ''
+    const printedAt = new Date().toLocaleString('zh-CN', { hour12: false })
+    const moneyCols: PdfColumn[] = [
+      { label: '期初借方', width: 62, align: 'right' },
+      { label: '期初贷方', width: 62, align: 'right' },
+      { label: '本期借方', width: 62, align: 'right' },
+      { label: '本期贷方', width: 62, align: 'right' },
+      { label: '期末借方', width: 62, align: 'right' },
+      { label: '期末贷方', width: 62, align: 'right' },
+    ]
+    const fmt = (n: any) => Number(n ?? 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    if (kind === 'balance') {
+      const data = await this.balanceTable(query)
+      const columns: PdfColumn[] = [
+        { label: '科目编码', width: 64 },
+        { label: '科目名称', width: 100 },
+        ...moneyCols,
+      ]
+      const rows = (data.rows ?? []).map((r: any) => [
+        r.code, r.name, fmt(r.openingDebit), fmt(r.openingCredit), fmt(r.periodDebit), fmt(r.periodCredit), fmt(r.closingDebit), fmt(r.closingCredit),
+      ])
+      const t = data.totals ?? {}
+      rows.push(['合计', '', fmt(t.openingDebit), fmt(t.openingCredit), fmt(t.periodDebit), fmt(t.periodCredit), fmt(t.closingDebit), fmt(t.closingCredit)])
+      const buffer = await this.pdf.renderBook({
+        title: '科目余额表', companyName,
+        metaLines: ['期间：' + data.period?.startPeriod + ' 至 ' + data.period?.endPeriod, '单位：元'],
+        columns, rows, printedBy: operator?.nickname, printedAt,
+      })
+      return { buffer, filename: '科目余额表_' + data.period?.endPeriod + '.pdf' }
+    }
+    if (kind === 'trial-balance') {
+      const data = await this.trialBalance(query)
+      const columns: PdfColumn[] = [
+        { label: '科目编码', width: 64 },
+        { label: '科目名称', width: 100 },
+        ...moneyCols,
+      ]
+      const rows = (data.rows ?? []).map((r: any) => [
+        r.code, r.name, fmt(r.openingDebit), fmt(r.openingCredit), fmt(r.periodDebit), fmt(r.periodCredit), fmt(r.closingDebit), fmt(r.closingCredit),
+      ])
+      const t = data.totals ?? {}
+      rows.push(['合计', '', fmt(t.openingDebit), fmt(t.openingCredit), fmt(t.periodDebit), fmt(t.periodCredit), fmt(t.closingDebit), fmt(t.closingCredit)])
+      rows.push(['试算结果', data.balanced ? '平衡' : '不平衡（差异 ' + fmt(data.difference) + '）', '', '', '', '', '', ''])
+      const buffer = await this.pdf.renderBook({
+        title: '试算平衡表', companyName,
+        metaLines: ['期间：' + data.period?.startPeriod + ' 至 ' + data.period?.endPeriod, '单位：元'],
+        columns, rows, printedBy: operator?.nickname, printedAt,
+      })
+      return { buffer, filename: '试算平衡表_' + data.period?.endPeriod + '.pdf' }
+    }
+    if (kind === 'ledger') {
+      const accountId = query.accountId || query.accountIds?.[0]
+      if (!accountId) throw new BadRequestException('请选择会计科目')
+      const data = await this.ledger({ ...query, accountId })
+      const columns: PdfColumn[] = [
+        { label: '日期', width: 66 },
+        { label: '凭证号', width: 70 },
+        { label: '摘要', width: 150 },
+        { label: '借方金额', width: 72, align: 'right' },
+        { label: '贷方金额', width: 72, align: 'right' },
+        { label: '方向', width: 34, align: 'center' },
+        { label: '余额', width: 78, align: 'right' },
+      ]
+      const rows = (data.rows ?? []).map((r: any) => [
+        String(r.voucherDate ?? '').slice(0, 10),
+        r.period + '-' + r.word + '-' + String(r.voucherNo).padStart(4, '0'),
+        r.summary ?? '', fmt(r.debit), fmt(r.credit), r.direction === 'credit' ? '贷' : '借', fmt(r.balance),
+      ])
+      const s = data.summary ?? {}
+      rows.push(['合计', '', '', fmt(s.periodDebit), fmt(s.periodCredit), s.closingDirection === 'credit' ? '贷' : '借', fmt(s.closingBalance)])
+      const buffer = await this.pdf.renderBook({
+        title: '总账 - ' + (data.account?.code ?? '') + ' ' + (data.account?.name ?? ''), companyName,
+        metaLines: ['期间：' + data.period?.startPeriod + ' 至 ' + data.period?.endPeriod, '单位：元'],
+        columns, rows, printedBy: operator?.nickname, printedAt,
+      })
+      return { buffer, filename: '总账_' + (data.account?.code ?? '') + '_' + data.period?.endPeriod + '.pdf' }
+    }
+    throw new BadRequestException('账簿类型不合法，仅支持 balance / trial-balance / ledger')
+  }
+
   /**
    * 试算平衡表（BK-08）：借贷平衡 + 会计恒等式 + 逐科目方向校验，三项全通过才算平衡。
    */
@@ -723,6 +1055,371 @@ export class BooksService {
       checks,
       balanced: checks.debitCredit.pass && checks.equation.pass && checks.direction.pass,
       difference: this.toAmount(debitCreditDifference),
+    }
+  }
+
+  // ==================== GAP-18 科目汇总表 / 凭证汇总表 ====================
+
+  /** 科目汇总表：期间内有发生额的最末级科目借贷发生额汇总 */
+  async accountSummary(query: SummaryQueryDto): Promise<{
+    startPeriod: number
+    endPeriod: number
+    rows: Array<{
+      accountId: string
+      code: string
+      name: string
+      direction: BalanceDirection
+      debit: number
+      credit: number
+      entryCount: number
+      voucherCount: number
+    }>
+    totals: { debit: number; credit: number; balanced: boolean }
+  }> {
+    const endPeriod = query.endPeriod ?? currentPeriod()
+    const startPeriod = query.startPeriod ?? endPeriod
+    if (startPeriod > endPeriod) throw new BadRequestException('起始期间不能大于结束期间')
+
+    const scope = await this.dataScope.resolveCurrent()
+    const scopedDeptIds = scope.all ? undefined : scope.departmentIds
+    const { balances, accounts } = await this.getBalances(
+      { startPeriod, endPeriod },
+      { includeUnapproved: query.includeUnapproved, dataScope: scope },
+    )
+    // 张数/分录数：同源 loadEntriesWithVoucher（状态、软删、部门范围口径一致）
+    const entries = await this.loadEntriesWithVoucher({
+      fromPeriod: startPeriod,
+      toPeriod: endPeriod,
+      includeUnapproved: query.includeUnapproved,
+      departmentIds: scopedDeptIds,
+    })
+    const stats = new Map<string, { entryCount: number; vouchers: Set<string> }>()
+    for (const e of entries) {
+      const s = stats.get(e.accountId) ?? { entryCount: 0, vouchers: new Set<string>() }
+      s.entryCount += 1
+      s.vouchers.add(e.voucherId)
+      stats.set(e.accountId, s)
+    }
+
+    let debitCents = 0
+    let creditCents = 0
+    const rows: Array<{
+      accountId: string
+      code: string
+      name: string
+      direction: BalanceDirection
+      debit: number
+      credit: number
+      entryCount: number
+      voucherCount: number
+    }> = []
+    for (const a of accounts) {
+      if (!a.isLeaf) continue
+      const set = balances.get(a.id) ?? emptyAmount()
+      if (set.periodDebit === 0 && set.periodCredit === 0) continue
+      const stat = stats.get(a.id)
+      debitCents += set.periodDebit
+      creditCents += set.periodCredit
+      rows.push({
+        accountId: a.id,
+        code: a.code,
+        name: a.name,
+        direction: a.direction,
+        debit: this.toAmount(set.periodDebit),
+        credit: this.toAmount(set.periodCredit),
+        entryCount: stat?.entryCount ?? 0,
+        voucherCount: stat?.vouchers.size ?? 0,
+      })
+    }
+    return {
+      startPeriod,
+      endPeriod,
+      rows,
+      totals: {
+        debit: this.toAmount(debitCents),
+        credit: this.toAmount(creditCents),
+        balanced: debitCents === creditCents,
+      },
+    }
+  }
+
+  /** 凭证汇总表：按凭证字汇总期间凭证 */
+  async voucherSummary(query: SummaryQueryDto): Promise<{
+    startPeriod: number
+    endPeriod: number
+    rows: Array<{
+      word: string
+      voucherCount: number
+      voucherNoFrom: number
+      voucherNoTo: number
+      entryCount: number
+      debitTotal: number
+      creditTotal: number
+    }>
+    totals: {
+      voucherCount: number
+      entryCount: number
+      debitTotal: number
+      creditTotal: number
+      balanced: boolean
+    }
+  }> {
+    const endPeriod = query.endPeriod ?? currentPeriod()
+    const startPeriod = query.startPeriod ?? endPeriod
+    if (startPeriod > endPeriod) throw new BadRequestException('起始期间不能大于结束期间')
+
+    const scope = await this.dataScope.resolveCurrent()
+    const entries = await this.loadEntriesWithVoucher({
+      fromPeriod: startPeriod,
+      toPeriod: endPeriod,
+      includeUnapproved: query.includeUnapproved,
+      departmentIds: scope.all ? undefined : scope.departmentIds,
+    })
+    const groups = new Map<
+      string,
+      { word: string; vouchers: Map<string, number>; entryCount: number; debit: number; credit: number }
+    >()
+    let totalEntries = 0
+    let totalDebit = 0
+    let totalCredit = 0
+    const allVouchers = new Set<string>()
+    for (const e of entries) {
+      const g = groups.get(e.word) ?? {
+        word: e.word,
+        vouchers: new Map<string, number>(),
+        entryCount: 0,
+        debit: 0,
+        credit: 0,
+      }
+      g.vouchers.set(e.voucherId, Number(e.voucherNo))
+      g.entryCount += 1
+      g.debit += toCents(e.debit)
+      g.credit += toCents(e.credit)
+      groups.set(e.word, g)
+      allVouchers.add(e.voucherId)
+      totalEntries += 1
+      totalDebit += toCents(e.debit)
+      totalCredit += toCents(e.credit)
+    }
+    const wordOrder = ['记', '收', '付', '转']
+    const wordRank = (word: string) => {
+      const idx = wordOrder.indexOf(word)
+      return idx < 0 ? wordOrder.length : idx
+    }
+    const rows = [...groups.values()]
+      .sort((a, b) => wordRank(a.word) - wordRank(b.word) || a.word.localeCompare(b.word, 'zh-CN'))
+      .map((g) => {
+        const nos = [...g.vouchers.values()]
+        return {
+          word: g.word,
+          voucherCount: g.vouchers.size,
+          voucherNoFrom: nos.length ? Math.min(...nos) : 0,
+          voucherNoTo: nos.length ? Math.max(...nos) : 0,
+          entryCount: g.entryCount,
+          debitTotal: this.toAmount(g.debit),
+          creditTotal: this.toAmount(g.credit),
+        }
+      })
+    return {
+      startPeriod,
+      endPeriod,
+      rows,
+      totals: {
+        voucherCount: allVouchers.size,
+        entryCount: totalEntries,
+        debitTotal: this.toAmount(totalDebit),
+        creditTotal: this.toAmount(totalCredit),
+        balanced: totalDebit === totalCredit,
+      },
+    }
+  }
+
+  // ==================== GAP-17 辅助核算余额表 ====================
+
+  /** 辅助核算余额表：单一实现覆盖往来/部门/项目/员工四维度 */
+  async auxBalance(query: AuxBalanceQueryDto): Promise<{
+    dimension: string
+    period: { startPeriod: number; endPeriod: number; fiscalYear: number }
+    rows: Array<{
+      auxId: string | null
+      auxName: string
+      openingDebit: number
+      openingCredit: number
+      periodDebit: number
+      periodCredit: number
+      closingDebit: number
+      closingCredit: number
+    }>
+    totals: {
+      openingDebit: number
+      openingCredit: number
+      periodDebit: number
+      periodCredit: number
+      closingDebit: number
+      closingCredit: number
+    }
+  }> {
+    const dimension = query.dimension
+    const def = dimension ? await this.auxValue.getDefinition(dimension) : null
+    if (!def) throw new BadRequestException('辅助核算维度未注册')
+    const endPeriod = query.endPeriod ?? currentPeriod()
+    const startPeriod = query.startPeriod ?? endPeriod
+    if (startPeriod > endPeriod) throw new BadRequestException('起始期间不能大于结束期间')
+    let fiscalYear = query.fiscalYear ?? periodToYear(startPeriod)
+    if (fiscalYear * 100 + 1 > startPeriod) fiscalYear = periodToYear(startPeriod)
+    const yearStart = fiscalYear * 100 + 1
+
+    const scope = await this.dataScope.resolveCurrent()
+    const scopedDeptIds = scope.all ? undefined : scope.departmentIds
+
+    const accounts = await this.accountRepo.find({ order: { code: 'ASC' } })
+    let allowedAccountIds: Set<string> | null = null
+    if (query.accountIds?.length) {
+      // 与科目余额表口径一致：选中科目时包含其全部下级科目
+      const children = new Map<string, string[]>()
+      for (const a of accounts) {
+        if (!a.parentId) continue
+        const list = children.get(a.parentId) ?? []
+        list.push(a.id)
+        children.set(a.parentId, list)
+      }
+      allowedAccountIds = new Set<string>()
+      const stack = [...query.accountIds]
+      while (stack.length) {
+        const id = stack.pop()!
+        if (allowedAccountIds.has(id)) continue
+        allowedAccountIds.add(id)
+        for (const child of children.get(id) ?? []) stack.push(child)
+      }
+    }
+    const inAccounts = (accountId: string) => !allowedAccountIds || allowedAccountIds.has(accountId)
+
+    const initialRaw = await this.initialBalanceRepo.find({ where: { fiscalYear } })
+    const initialRows = (await this.auxValue.readInitialBalances(initialRaw)).filter(
+      (r) =>
+        inAccounts(r.accountId) &&
+        (scopedDeptIds === undefined ||
+          (!!r.departmentId && scopedDeptIds.includes(r.departmentId))),
+    )
+
+    const entries = (
+      await this.loadEntriesWithVoucher({
+        fromPeriod: yearStart,
+        toPeriod: endPeriod,
+        includeUnapproved: query.includeUnapproved,
+        departmentIds: scopedDeptIds,
+      })
+    ).filter((e) => inAccounts(e.accountId))
+
+    const normalizeAux = (value: string | null | undefined): string | null => {
+      const v = value?.trim()
+      return v ? v : null
+    }
+
+    type Bucket = {
+      auxId: string | null
+      auxName: string | null
+      openDebit: number
+      openCredit: number
+      periodDebit: number
+      periodCredit: number
+    }
+    const buckets = new Map<string, Bucket>()
+    const ensure = (rawId: string | null | undefined, rawName?: string | null): Bucket => {
+      const auxId = normalizeAux(rawId)
+      const key = auxId ?? '__none__'
+      let b = buckets.get(key)
+      if (!b) {
+        b = {
+          auxId,
+          auxName: normalizeAux(rawName) ?? auxId,
+          openDebit: 0,
+          openCredit: 0,
+          periodDebit: 0,
+          periodCredit: 0,
+        }
+        buckets.set(key, b)
+      } else if (!b.auxName && rawName) {
+        b.auxName = normalizeAux(rawName)
+      }
+      return b
+    }
+    for (const r of initialRows) {
+      const ref = r.aux?.[dimension]
+      const b = ensure(ref?.valueId ?? null, ref?.valueName ?? null)
+      const cents = toCents(r.amount)
+      if (r.direction === BalanceDirection.DEBIT) b.openDebit += cents
+      else b.openCredit += cents
+    }
+    for (const e of entries) {
+      const ref = e.aux?.[dimension]
+      const b = ensure(ref?.valueId ?? null, ref?.valueName ?? null)
+      const debit = toCents(e.debit)
+      const credit = toCents(e.credit)
+      if (e.period < startPeriod) {
+        b.openDebit += debit
+        b.openCredit += credit
+      } else {
+        b.periodDebit += debit
+        b.periodCredit += credit
+      }
+    }
+
+    const auxIdFilter = new Set((query.auxIds ?? []).map((v) => String(v ?? '').trim()).filter(Boolean))
+    const rows = [...buckets.values()]
+      .map((b) => {
+        const openCols = splitBalanceColumns(b.openDebit, b.openCredit)
+        const closeNet = b.openDebit - b.openCredit + b.periodDebit - b.periodCredit
+        const closeCols = splitBalanceColumns(closeNet, 0)
+        return {
+          auxId: b.auxId,
+          auxName: b.auxId ? (b.auxName ?? b.auxId) : '未指定',
+          openingDebit: this.toAmount(openCols.debit),
+          openingCredit: this.toAmount(openCols.credit),
+          periodDebit: this.toAmount(b.periodDebit),
+          periodCredit: this.toAmount(b.periodCredit),
+          closingDebit: this.toAmount(closeCols.debit),
+          closingCredit: this.toAmount(closeCols.credit),
+        }
+      })
+      .filter(
+        (r) =>
+          (auxIdFilter.size === 0 || (!!r.auxId && auxIdFilter.has(r.auxId))) &&
+          (r.openingDebit !== 0 ||
+            r.openingCredit !== 0 ||
+            r.periodDebit !== 0 ||
+            r.periodCredit !== 0 ||
+            r.closingDebit !== 0 ||
+            r.closingCredit !== 0),
+      )
+      .sort((a, b) => {
+        if (a.auxId === null) return b.auxId === null ? 0 : 1
+        if (b.auxId === null) return -1
+        return a.auxName.localeCompare(b.auxName, 'zh-CN') || a.auxId.localeCompare(b.auxId)
+      })
+    const totals = rows.reduce(
+      (acc, r) => ({
+        openingDebit: acc.openingDebit + toCents(r.openingDebit),
+        openingCredit: acc.openingCredit + toCents(r.openingCredit),
+        periodDebit: acc.periodDebit + toCents(r.periodDebit),
+        periodCredit: acc.periodCredit + toCents(r.periodCredit),
+        closingDebit: acc.closingDebit + toCents(r.closingDebit),
+        closingCredit: acc.closingCredit + toCents(r.closingCredit),
+      }),
+      { openingDebit: 0, openingCredit: 0, periodDebit: 0, periodCredit: 0, closingDebit: 0, closingCredit: 0 },
+    )
+    return {
+      dimension,
+      period: { startPeriod, endPeriod, fiscalYear },
+      rows,
+      totals: {
+        openingDebit: this.toAmount(totals.openingDebit),
+        openingCredit: this.toAmount(totals.openingCredit),
+        periodDebit: this.toAmount(totals.periodDebit),
+        periodCredit: this.toAmount(totals.periodCredit),
+        closingDebit: this.toAmount(totals.closingDebit),
+        closingCredit: this.toAmount(totals.closingCredit),
+      },
     }
   }
 

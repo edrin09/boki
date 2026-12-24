@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
+import { createHash } from 'crypto'
 import { DataSource, EntityManager, In } from 'typeorm'
 import { Account } from '../../entities/account.entity'
 import { Voucher } from '../../entities/voucher.entity'
@@ -11,6 +12,7 @@ import { InitialBalance } from '../../entities/initial-balance.entity'
 import {
   AccountCategory,
   BalanceDirection,
+  InitialBalanceSource,
   VoucherSource,
   VoucherStatus,
   VoucherWord,
@@ -24,6 +26,7 @@ import { VouchersService } from '../vouchers/vouchers.service'
 import { InitialBalanceService } from '../initial-balance/initial-balance.service'
 import { PeriodService } from '../period/period.service'
 import { SystemService } from '../system/system.service'
+import { AuxValueService, AuxMap } from '../aux/aux-value.service'
 import type { Operator } from '../../common/types/operator'
 import type { VoucherEntryDto } from '../vouchers/dto/voucher.dto'
 import type { ClosingExecuteDto, ClosingQueryDto, ClosingRollbackDto } from './dto/closing.dto'
@@ -59,6 +62,38 @@ interface ProfitRow {
   departmentName: string | null
   projectName: string | null
   employeeName: string | null
+  /** 通用辅助核算：code -> { valueId, valueName } */
+  aux?: AuxMap
+  auxNames?: Record<string, string>
+}
+
+/**
+ * 计算结转预览指纹（CL-09）。
+ *
+ * 输入只取「参与结转的已审核凭证条数 + 借贷金额合计（分）」这两类稳定数值，
+ * 拼成固定顺序的字符串再做 sha256，不依赖任何 Map / 查询结果的迭代顺序。
+ */
+function buildFingerprint(entryCount: number, debitCents: number, creditCents: number): string {
+  const payload = [entryCount, debitCents, creditCents].join('|')
+  return createHash('sha256').update(payload, 'utf8').digest('hex')
+}
+
+const auxKeyOf = (aux: AuxMap | undefined | null): string => {
+  const parts = Object.entries(aux ?? {})
+    .filter(([, ref]) => Boolean(ref?.valueId))
+    .map(([code, ref]) => `${code}=${ref.valueId}`)
+    .sort()
+  return parts.length ? parts.join('|') : '-'
+}
+const auxIdsOf = (aux: AuxMap | undefined | null): Record<string, string> => {
+  const out: Record<string, string> = {}
+  for (const [code, ref] of Object.entries(aux ?? {})) if (ref?.valueId) out[code] = ref.valueId
+  return out
+}
+const auxNamesOf = (aux: AuxMap | undefined | null): Record<string, string> => {
+  const out: Record<string, string> = {}
+  for (const [code, ref] of Object.entries(aux ?? {})) out[code] = ref.valueName ?? ref.valueId
+  return out
 }
 
 export interface ClosingPreview {
@@ -85,8 +120,15 @@ export interface ClosingPreview {
     debitTotal: number
     creditTotal: number
   } | null
-  /** 本期未审核凭证数（>0 时不允许结转） */
+  /** 本期未审核凭证数（>0 时不允许结转；只增不减，保留原字段） */
   draftCount: number
+  /** VO-09：本期已审核但尚未记账的凭证数（>0 时不允许结转） */
+  pendingPostCount: number
+  /**
+   * 结转预览指纹（CL-09）：由「参与结转的已审核凭证条数 + 借贷金额合计（分）」
+   * 稳定哈希得出。执行时必须回传该指纹，数据在此期间变化则拒绝执行。
+   */
+  fingerprint: string
   /** 12 月年末结转本年利润到未分配利润；非 12 月为 null */
   yearEnd: {
     /** 本年利润余额绝对值 */
@@ -96,8 +138,18 @@ export interface ClosingPreview {
     entries: VoucherEntryDto[]
     undistributedAccount: { id: string; code: string; name: string } | null
     /** 年末结转后自动生成下一年期初余额的结果（仅执行时返回） */
-    carryForward?: { created: number; skipped: boolean }
+    carryForward?: CarryForwardResult
   } | null
+}
+
+/** 年末结转生成下一年期初余额的结果（CL-04 覆盖式重跑） */
+export interface CarryForwardResult {
+  /** 本次写入的下一年期初条数 */
+  created: number
+  /** 一条都没写入、且全部被手工期初挡住时为 true（前端据此提示「已存在，未覆盖」） */
+  skipped: boolean
+  /** 因同键已有手工录入（sourceType=manual）而跳过的科目（形如「1001 库存现金」） */
+  manualConflicts: string[]
 }
 
 /**
@@ -107,7 +159,7 @@ export interface ClosingPreview {
  * 收入类 借 收入 / 贷 本年利润，费用类 借 本年利润 / 贷 费用。
  *
  * 三个约束（与手工做账一致）：
- * 1. 只结转已审核凭证，本期存在未审核凭证时拒绝结转；
+ * 1. 只结转已入账（POSTED）凭证；本期存在未审核或已审核未入账凭证时拒绝结转；
  * 2. 同一期间只允许一张结转凭证，已结转需先「取消结转」；
  * 3. 按「科目 + 辅助核算」拆分结转，保证 6001（往来单位）/6601（部门）等
  *    声明了辅助核算的科目不会因为缺辅助项而无法记账。
@@ -129,6 +181,7 @@ export class ClosingService {
     private readonly periodService: PeriodService,
     private readonly dataSource: DataSource,
     private readonly systemService: SystemService,
+    private readonly auxValue: AuxValueService,
   ) {}
 
   /** 结转预览（不落库） */
@@ -136,13 +189,16 @@ export class ClosingService {
     const period = query.period ?? currentPeriod()
     const built = await this.build(period)
     const yearEnd = await this.buildYearEnd(period, built.profitCents)
-    const [existing, draftCount] = await Promise.all([
+    const [existing, draftCount, pendingPostCount, fingerprint] = await Promise.all([
       this.findClosingVoucher(period),
       this.voucherRepo.count({ where: { period, status: VoucherStatus.DRAFT } }),
+      this.voucherRepo.count({ where: { period, status: VoucherStatus.APPROVED } }),
+      this.computeFingerprint(period),
     ])
 
     return {
       period,
+      fingerprint,
       voucherDate: periodEndDate(period),
       profitAccount: built.profitAccount
         ? { id: built.profitAccount.id, code: built.profitAccount.code, name: built.profitAccount.name }
@@ -165,13 +221,29 @@ export class ClosingService {
           }
         : null,
       draftCount,
+      pendingPostCount,
       yearEnd,
     }
   }
 
-  /** 执行结转：生成已审核的结转凭证 */
+  /**
+   * 执行结转：生成已审核的结转凭证。
+   *
+   * CL-05：损益结转凭证 + 年末结转凭证 + 下一年期初余额三处写入在同一个事务里，
+   * 任一步失败整体回滚；不再用手工 unapprove/remove 做补偿（补偿自身失败时会留下半套数据）。
+   */
   async execute(dto: ClosingExecuteDto, operator: Operator): Promise<ClosingPreview> {
     const period = dto.period
+
+    // CL-09：预览后数据若被改动（凭证新增/审核/反审核/改金额），指纹必然变化，
+    // 此时拒绝执行，避免用户按过期预览结出一张错误的结转凭证。
+    if (dto.fingerprint) {
+      const current = await this.computeFingerprint(period)
+      if (current !== dto.fingerprint) {
+        throw new BadRequestException('结转数据已变化，请重新预览后再执行')
+      }
+    }
+
     const existing = await this.findClosingVoucher(period)
     if (existing) {
       const no = `${existing.word}-${String(existing.voucherNo).padStart(4, '0')}`
@@ -200,6 +272,12 @@ export class ClosingService {
     })
     if (draftCount > 0) {
       throw new BadRequestException(`本期还有 ${draftCount} 张未审核凭证，请先审核后再结转损益`)
+    }
+    const pendingPostCount = await this.voucherRepo.count({
+      where: { period, status: VoucherStatus.APPROVED },
+    })
+    if (pendingPostCount > 0) {
+      throw new BadRequestException(`还有 ${pendingPostCount} 张已审核未入账凭证，请先记账`)
     }
 
     // 强制按月顺序结转：以前期间若还有未结转的损益余额，必须先结转以前期间
@@ -233,31 +311,36 @@ export class ClosingService {
     // 年末结转分录要在生成损益结转凭证前算好：此时 3102 余额不含本期结转
     const yearEnd = await this.buildYearEnd(period, built.profitCents)
 
-    const created = await this.vouchersService.create(
-      {
-        // 结转凭证使用独立凭证字「转」，与手工「记」字凭证分开编号（CL-10）
-        word: VoucherWord.TRANSFER,
-        voucherDate,
-        entries: built.entries,
-        remark: remark.slice(0, 200),
-      },
-      operator,
-      true,
-    )
+    const outcome = await this.dataSource.transaction(async (manager) => {
+      // 事务内二次确认：并发下两个请求都通过事务外校验时，只允许一个落库
+      const again = await this.findClosingVoucher(period, manager)
+      if (again) {
+        const no = `${again.word}-${String(again.voucherNo).padStart(4, '0')}`
+        throw new BadRequestException(`本期已结转（${no}），如需重做请先取消结转`)
+      }
 
-    // 结转后损益类余额必须为零，否则说明取数口径有漏（比如辅助核算拆分不全）
-    try {
-      await this.assertProfitCleared(period, profitAccountIds)
-    } catch (e) {
-      await this.vouchersService.unapprove(created.id)
-      await this.vouchersService.remove(created.id)
-      throw e
-    }
+      // 结转凭证使用独立凭证字「转」，与手工「记」字凭证分开编号（CL-10）；
+      // 来源标记随创建一次写入，不再事后 update（否则事务外可能出现无标记的结转凭证）
+      await this.vouchersService.create(
+        {
+          word: VoucherWord.TRANSFER,
+          voucherDate,
+          entries: built.entries,
+          remark: remark.slice(0, 200),
+        },
+        operator,
+        true,
+        { type: VoucherSource.CLOSING, id: String(period) },
+        manager,
+        true,
+      )
 
-    let yearEndVoucher: any = null
-    if (yearEnd?.entries.length) {
-      try {
-        yearEndVoucher = await this.vouchersService.create(
+      // 结转后损益类余额必须为零，否则说明取数口径有漏（比如辅助核算拆分不全）。
+      // 断言失败直接抛错，由事务回滚掉刚写入的凭证。
+      await this.assertProfitCleared(period, profitAccountIds, manager)
+
+      if (yearEnd?.entries.length) {
+        await this.vouchersService.create(
           {
             word: VoucherWord.TRANSFER,
             voucherDate,
@@ -266,35 +349,41 @@ export class ClosingService {
           },
           operator,
           true,
+          { type: VoucherSource.CLOSING, id: String(period) },
+          manager,
+          true,
         )
-      } catch (e) {
-        // 年末结转失败时回滚已生成的损益结转凭证，避免留下半套数据
-        await this.vouchersService.unapprove(created.id)
-        await this.vouchersService.remove(created.id)
-        throw e
       }
-    }
 
-    // 打上来源标记，便于识别「已结转」与做反结转
-    await this.voucherRepo.update(
-      { id: created.id },
-      { sourceType: VoucherSource.CLOSING, sourceId: String(period) },
-    )
-    if (yearEndVoucher) {
-      await this.voucherRepo.update(
-        { id: yearEndVoucher.id },
-        { sourceType: VoucherSource.CLOSING, sourceId: String(period) },
-      )
-    }
+      // 12 月结转完成后，把资产负债表余额结转到下一年期初（CL-04 覆盖式重跑）
+      const carryForward =
+        period % 100 === 12
+          ? await this.carryForwardNextYear(period, operator, manager)
+          : undefined
+      return { carryForward }
+    })
 
-    // 12 月结转完成后，把资产负债表余额结转到下一年期初
-    let carryForward: { created: number; skipped: boolean } | undefined
-    if (period % 100 === 12) {
-      carryForward = await this.carryForwardNextYear(period)
-    }
-
+    // 预览放在事务提交之后：只读已落库数据，避免事务内快照与实际结果不一致
     const result = await this.preview({ period })
-    if (result.yearEnd && carryForward) result.yearEnd.carryForward = carryForward
+    if (result.yearEnd && outcome.carryForward) result.yearEnd.carryForward = outcome.carryForward
+    // AU-03：期末结转操作留痕（期间/结转凭证/是否年末结转）
+    await this.systemService.recordChange({
+      entityType: 'closing',
+      recordId: String(period),
+      action: '期末结转',
+      module: 'closing',
+      method: 'POST',
+      path: '/closing/execute',
+      userId: operator.id,
+      username: operator.nickname || operator.id,
+      before: { period, closed: false },
+      after: {
+        period,
+        closed: true,
+        closingVoucher: result.existingVoucher ? `${result.existingVoucher.word}-${result.existingVoucher.voucherNo}` : null,
+        yearEnd: result.yearEnd ? { profitBalance: result.yearEnd.profitBalance, direction: result.yearEnd.direction, entryCount: result.yearEnd.entries.length } : null,
+      },
+    })
     return result
   }
 
@@ -320,11 +409,21 @@ export class ClosingService {
     }
 
     // 12 月可能同时有损益结转和年末结转两张凭证，按倒序全部删除
+    // CL-04：先回收本年度结转生成的下一年期初，再删凭证。
+    // 顺序不能反：回收只依赖期间、与凭证无关，先做则任一步失败都能再点一次「反结账」补救；
+    // 若先删凭证后回收失败，凭证已没了，重试会 404「本期尚未结转」，次年残留期初无法再回收。
+    const reclaimed = await this.reclaimCarriedForward(period)
     for (const voucher of existingList.sort((a, b) => b.voucherNo - a.voucherNo)) {
-      if (voucher.status === VoucherStatus.APPROVED) {
-        await this.vouchersService.unapprove(voucher.id, { allowClosing: true })
+      if (voucher.status === VoucherStatus.POSTED) {
+        await this.vouchersService.unpost(voucher.id, operator, { allowClosing: true })
       }
-      await this.vouchersService.remove(voucher.id, { allowClosing: true })
+      if (voucher.status === VoucherStatus.POSTED || voucher.status === VoucherStatus.APPROVED) {
+        await this.vouchersService.unapprove(voucher.id, operator, {
+          allowClosing: true,
+          reason,
+        })
+      }
+      await this.vouchersService.remove(voucher.id, operator, { allowClosing: true })
     }
     // 反结账是破坏性操作，必须留痕（谁、什么原因、删了哪几张凭证）
     await this.systemService.record({
@@ -338,12 +437,41 @@ export class ClosingService {
         period,
         reason,
         vouchers: existingList.map((v) => `${v.word}-${v.voucherNo}`),
+        reclaimedInitialBalances: reclaimed,
       }),
     })
     return { message: `${period} 期间结转已取消`, reason }
   }
 
   // ==================== 内部 ====================
+
+  /**
+   * CL-04：反结账回收——删除本年度结转生成的下一年期初余额。
+   *
+   * 只删带 sourceType=carried_forward 标记的行（系统自己写的），
+   * 用户手工录入的期初（manual）一条都不动。非 12 月结转不会写下一年期初，
+   * 直接返回 0；回收条数写进审计，便于事后追溯反结账影响了哪些数据。
+   */
+  private async reclaimCarriedForward(period: number): Promise<number> {
+    if (period % 100 !== 12) return 0
+    const year = Math.floor(period / 100)
+    const companyId = requireCompanyId()
+    // 只有本年 12 月结转会写「下一年」的期初，因此 fiscalYear + sourceType 已足以定位；
+    // 再叠加 carriedFromYear 会漏掉历史版本写入、未记录来源年份的旧行。
+    // 期初纵表与期初主表没有数据库级联，删除下年系统结转期初时须一并清理其辅助核算行，
+    // 否则反结账后 fin_initial_balance_aux 会残留孤儿记录。
+    return this.dataSource.transaction(async (manager) => {
+      const repo = manager.getRepository(InitialBalance)
+      const rows = await repo.find({
+        where: { companyId, fiscalYear: year + 1, sourceType: InitialBalanceSource.CARRIED_FORWARD },
+        select: ['id'],
+      })
+      if (!rows.length) return 0
+      await this.auxValue.deleteInitialAux(manager, rows.map((r) => r.id))
+      const result = await repo.delete({ id: In(rows.map((r) => r.id)) })
+      return result.affected ?? rows.length
+    })
+  }
 
   /**
    * 汇总本期之前（含本期、不含本期结转凭证）的损益余额，并组装结转分录。
@@ -366,61 +494,60 @@ export class ClosingService {
       return { rows: [], entries: [], expenseCents: 0, revenueCents: 0, profitCents: 0, profitAccount }
     }
 
-    const raw = await this.entryRepo
+    // 只取「本期发生额」的明细行，经辅助核算服务解析（纵表优先、旧列回退）后
+    // 按「科目 + 完整辅助核算组合」聚合；不再在 SQL 里硬编码四个旧列。
+    const rawEntries = await this.entryRepo
       .createQueryBuilder('e')
-      .select('e.accountId', 'accountId')
+      .select('e.id', 'id')
+      .addSelect('e.companyId', 'companyId')
+      .addSelect('e.accountId', 'accountId')
       .addSelect('e.partnerId', 'partnerId')
       .addSelect('e.departmentId', 'departmentId')
       .addSelect('e.projectId', 'projectId')
       .addSelect('e.employeeId', 'employeeId')
-      .addSelect('SUM(e.debit)', 'debit')
-      .addSelect('SUM(e.credit)', 'credit')
-      // 只取「本期发生额」：以前期间必须已结转（见 execute 的按月顺序校验），
-      // 因此以前期间的损益余额恒为零，无需再累计历史发生额。
+      .addSelect('e.debit', 'debit')
+      .addSelect('e.credit', 'credit')
       .innerJoin(
         Voucher,
         'v',
         'v.id = e.voucherId AND v.company_id = e.company_id AND v.period = :period AND v.status = :status',
         {
           period,
-          status: VoucherStatus.APPROVED,
+          status: VoucherStatus.POSTED,
         },
       )
-      .groupBy('e.accountId')
-      .addGroupBy('e.partnerId')
-      .addGroupBy('e.departmentId')
-      .addGroupBy('e.projectId')
-      .addGroupBy('e.employeeId')
-      .getRawMany<{
-        accountId: string
-        partnerId: string | null
-        departmentId: string | null
-        projectId: string | null
-        employeeId: string | null
-        debit: number | string | null
-        credit: number | string | null
-      }>()
-
-    const names = await this.loadAuxNames(raw)
+      .where('e.accountId IN (:...accountIds)', { accountIds: Array.from(leafMap.keys()) })
+      .getRawMany<{ id: string; accountId: string; debit: number | string | null; credit: number | string | null }>()
+    const resolvedEntries = await this.auxValue.readEntries(rawEntries)
+    type Group = { accountId: string; aux: AuxMap; debitCents: number; creditCents: number }
+    const grouped = new Map<string, Group>()
+    for (const e of resolvedEntries) {
+      const key = `${e.accountId}|${auxKeyOf(e.aux)}`
+      const g = grouped.get(key) ?? { accountId: e.accountId, aux: { ...e.aux }, debitCents: 0, creditCents: 0 }
+      g.debitCents += toCents(e.debit ?? 0)
+      g.creditCents += toCents(e.credit ?? 0)
+      grouped.set(key, g)
+    }
 
     const rows: ProfitRow[] = []
     const entries: VoucherEntryDto[] = []
     let expenseCents = 0
     let revenueCents = 0
 
-    for (const r of raw) {
-      const account = leafMap.get(r.accountId)
+    for (const g of grouped.values()) {
+      const account = leafMap.get(g.accountId)
       if (!account) continue
-      const net = toCents(r.debit ?? 0) - toCents(r.credit ?? 0)
+      const net = g.debitCents - g.creditCents
       if (net === 0) continue
 
       const isDebitBalance = net > 0
       const cents = Math.abs(net)
-      const aux = {
-        partnerId: r.partnerId ?? undefined,
-        departmentId: r.departmentId ?? undefined,
-        projectId: r.projectId ?? undefined,
-        employeeId: r.employeeId ?? undefined,
+      const auxIds = auxIdsOf(g.aux)
+      const legacy = {
+        partnerId: auxIds.partner ?? undefined,
+        departmentId: auxIds.department ?? undefined,
+        projectId: auxIds.project ?? undefined,
+        employeeId: auxIds.employee ?? undefined,
       }
 
       rows.push({
@@ -430,14 +557,16 @@ export class ClosingService {
         direction: isDebitBalance ? BalanceDirection.DEBIT : BalanceDirection.CREDIT,
         amount: fromCents(cents),
         closingDirection: isDebitBalance ? BalanceDirection.CREDIT : BalanceDirection.DEBIT,
-        partnerId: r.partnerId ?? null,
-        departmentId: r.departmentId ?? null,
-        projectId: r.projectId ?? null,
-        employeeId: r.employeeId ?? null,
-        partnerName: r.partnerId ? (names.partner.get(r.partnerId) ?? null) : null,
-        departmentName: r.departmentId ? (names.dept.get(r.departmentId) ?? null) : null,
-        projectName: r.projectId ? (names.project.get(r.projectId) ?? null) : null,
-        employeeName: r.employeeId ? (names.employee.get(r.employeeId) ?? null) : null,
+        partnerId: legacy.partnerId ?? null,
+        departmentId: legacy.departmentId ?? null,
+        projectId: legacy.projectId ?? null,
+        employeeId: legacy.employeeId ?? null,
+        partnerName: g.aux.partner?.valueName ?? null,
+        departmentName: g.aux.department?.valueName ?? null,
+        projectName: g.aux.project?.valueName ?? null,
+        employeeName: g.aux.employee?.valueName ?? null,
+        aux: g.aux,
+        auxNames: auxNamesOf(g.aux),
       })
 
       // 借方余额（费用/支出）→ 贷该科目；贷方余额（收入）→ 借该科目
@@ -446,7 +575,8 @@ export class ClosingService {
         entries.push({
           summary: CLOSING_SUMMARY,
           accountId: account.id,
-          ...aux,
+          ...legacy,
+          aux: auxIds,
           credit: fromCents(cents),
         })
       } else {
@@ -454,7 +584,8 @@ export class ClosingService {
         entries.push({
           summary: CLOSING_SUMMARY,
           accountId: account.id,
-          ...aux,
+          ...legacy,
+          aux: auxIds,
           debit: fromCents(cents),
         })
       }
@@ -471,6 +602,37 @@ export class ClosingService {
     }
 
     return { rows, entries, expenseCents, revenueCents, profitCents, profitAccount }
+  }
+
+  /**
+   * 按当前数据重算结转指纹（CL-09）。
+   *
+   * 取数与 build() 完全同源：本期已审核凭证、损益类末级科目、按辅助核算拆分。
+   * 任一条被审核 / 反审核 / 修改金额，条数或金额合计都会变化，指纹随之失效。
+   */
+  private async computeFingerprint(period: number): Promise<string> {
+    const raw = await this.entryRepo
+      .createQueryBuilder('e')
+      .select('COUNT(1)', 'cnt')
+      .addSelect('SUM(e.debit)', 'debit')
+      .addSelect('SUM(e.credit)', 'credit')
+      .innerJoin(
+        Voucher,
+        'v',
+        'v.id = e.voucherId AND v.company_id = e.company_id AND v.period = :period AND v.status = :status',
+        { period, status: VoucherStatus.POSTED },
+      )
+      .innerJoin(Account, 'a', 'a.id = e.accountId AND a.company_id = e.company_id')
+      .where('a.category = :category', { category: AccountCategory.PROFIT })
+      .andWhere('a.is_leaf = 1')
+      .andWhere('a.status = 1')
+      .getRawOne<{ cnt: number | string | null; debit: number | string | null; credit: number | string | null }>()
+
+    return buildFingerprint(
+      Number(raw?.cnt ?? 0) || 0,
+      toCents(raw?.debit ?? 0),
+      toCents(raw?.credit ?? 0),
+    )
   }
 
   /**
@@ -510,7 +672,7 @@ export class ClosingService {
         'v.id = e.voucherId AND v.company_id = e.company_id AND v.period <= :period AND v.status = :status AND NOT (v.sourceType = :closingType AND v.sourceId = :closingId)',
         {
           period,
-          status: VoucherStatus.APPROVED,
+          status: VoucherStatus.POSTED,
           closingType: VoucherSource.CLOSING,
           closingId: String(period),
         },
@@ -559,17 +721,44 @@ export class ClosingService {
 
   /**
    * 年末结转后，把 12/31 的资产负债表科目余额结转到下一年期初。
-   * 已存在下年期初时不覆盖，返回 skipped。
+   *
+   * CL-04 覆盖式重跑：先删掉下一年由系统结转生成的期初（sourceType=carried_forward），
+   * 再按当前余额重算写入；用户手工录入的期初（sourceType=manual）一律保留，
+   * 同键（科目 + 辅助核算）已被手工占用时跳过该键并计入 manualConflicts，
+   * 交给用户在「期初余额」里自行裁决，系统不擅自覆盖人工数据。
    */
   private async carryForwardNextYear(
     period: number,
-  ): Promise<{ created: number; skipped: boolean }> {
+    operator: Operator,
+    manager: EntityManager,
+  ): Promise<CarryForwardResult> {
     const year = Math.floor(period / 100)
     const nextYear = year + 1
     const yearStart = year * 100 + 1
+    const companyId = requireCompanyId()
+    const initialBalanceRepo = manager.getRepository(InitialBalance)
 
-    const existing = await this.initialBalanceRepo.count({ where: { fiscalYear: nextYear } })
-    if (existing > 0) return { created: 0, skipped: true }
+    // 先清掉上一年度结转留下的痕迹，保证重跑不会翻倍（幂等）
+    const staleCarried = await initialBalanceRepo.find({
+      where: { companyId, fiscalYear: nextYear, sourceType: InitialBalanceSource.CARRIED_FORWARD },
+      select: ['id'],
+    })
+    if (staleCarried.length) {
+      await this.auxValue.deleteInitialAux(manager, staleCarried.map((r) => r.id))
+    }
+    await initialBalanceRepo.delete({
+      companyId,
+      fiscalYear: nextYear,
+      sourceType: InitialBalanceSource.CARRIED_FORWARD,
+    })
+    // 下一年仍保留的手工期初：同键不允许被系统覆盖
+    const manualRaw = await initialBalanceRepo.find({
+      where: { companyId, fiscalYear: nextYear, sourceType: InitialBalanceSource.MANUAL },
+    })
+    const manualRows = await this.auxValue.readInitialBalances(manualRaw, { manager })
+    const manualKeys = new Set(
+      manualRows.map((r) => `${r.accountId}|${auxKeyOf(r.aux)}`),
+    )
 
     const accounts = await this.accountRepo.find()
     const accountMap = new Map(accounts.map((a) => [a.id, a]))
@@ -583,88 +772,89 @@ export class ClosingService {
       departmentId: string | null
       projectId: string | null
       employeeId: string | null
+      aux: AuxMap
       netCents: number
     }
     const totals = new Map<string, CarryItem>()
-    const keyOf = (
-      accountId: string,
-      partnerId: string | null,
-      departmentId: string | null,
-      projectId: string | null,
-      employeeId: string | null,
-    ) => `${accountId}|${partnerId ?? ''}|${departmentId ?? ''}|${projectId ?? ''}|${employeeId ?? ''}`
-
-    // 本年已有期初余额先计入（下一年期初 = 本年年初 + 本年发生）
-    const currentOpenings = await this.initialBalanceRepo.find({ where: { fiscalYear: year } })
-    for (const row of currentOpenings) {
-      if (!balanceAccountIds.has(row.accountId)) continue
-      const key = keyOf(row.accountId, row.partnerId, row.departmentId, row.projectId, row.employeeId)
-      const item = totals.get(key) ?? {
-        accountId: row.accountId,
-        partnerId: row.partnerId,
-        departmentId: row.departmentId,
-        projectId: row.projectId,
-        employeeId: row.employeeId,
-        netCents: 0,
+    const ensureItem = (accountId: string, aux: AuxMap): CarryItem => {
+      const key = `${accountId}|${auxKeyOf(aux)}`
+      let item = totals.get(key)
+      if (!item) {
+        const ids = auxIdsOf(aux)
+        item = {
+          accountId,
+          partnerId: ids.partner ?? null,
+          departmentId: ids.department ?? null,
+          projectId: ids.project ?? null,
+          employeeId: ids.employee ?? null,
+          aux: { ...aux },
+          netCents: 0,
+        }
+        totals.set(key, item)
       }
-      item.netCents +=
-        row.direction === BalanceDirection.DEBIT ? toCents(row.amount) : -toCents(row.amount)
-      totals.set(key, item)
+      return item
     }
 
-    // 本年已审核凭证发生额
-    const rows = await this.entryRepo
+    // 本年已有期初余额先计入（下一年期初 = 本年年初 + 本年发生）
+    const currentRaw = await initialBalanceRepo.find({ where: { companyId, fiscalYear: year } })
+    const currentOpenings = await this.auxValue.readInitialBalances(currentRaw, { manager })
+    for (const row of currentOpenings) {
+      if (!balanceAccountIds.has(row.accountId)) continue
+      const item = ensureItem(row.accountId, row.aux)
+      item.netCents +=
+        row.direction === BalanceDirection.DEBIT ? toCents(row.amount) : -toCents(row.amount)
+    }
+
+    // 本年已审核凭证发生额（走事务内 manager，才能读到本次刚生成的结转凭证）
+    const entryRepo = new CompanyScopedRepository(manager.getRepository(VoucherEntry), VoucherEntry)
+    const rawDetail = await entryRepo
       .createQueryBuilder('e')
-      .select('e.accountId', 'accountId')
+      .select('e.id', 'id')
+      .addSelect('e.companyId', 'companyId')
+      .addSelect('e.accountId', 'accountId')
       .addSelect('e.partnerId', 'partnerId')
       .addSelect('e.departmentId', 'departmentId')
       .addSelect('e.projectId', 'projectId')
       .addSelect('e.employeeId', 'employeeId')
-      .addSelect('SUM(e.debit)', 'debit')
-      .addSelect('SUM(e.credit)', 'credit')
+      .addSelect('e.debit', 'debit')
+      .addSelect('e.credit', 'credit')
       .innerJoin(
         Voucher,
         'v',
         'v.id = e.voucherId AND v.company_id = e.company_id AND v.period >= :yearStart AND v.period <= :period AND v.status = :status',
-        { yearStart, period, status: VoucherStatus.APPROVED },
+        { yearStart, period, status: VoucherStatus.POSTED },
       )
-      .groupBy('e.accountId')
-      .addGroupBy('e.partnerId')
-      .addGroupBy('e.departmentId')
-      .addGroupBy('e.projectId')
-      .addGroupBy('e.employeeId')
       .getRawMany<{
+        id: string
         accountId: string
-        partnerId: string | null
-        departmentId: string | null
-        projectId: string | null
-        employeeId: string | null
         debit: number | string | null
         credit: number | string | null
       }>()
+    const rows = await this.auxValue.readEntries(rawDetail, { manager })
 
     for (const r of rows) {
       if (!balanceAccountIds.has(r.accountId)) continue
-      const key = keyOf(r.accountId, r.partnerId, r.departmentId, r.projectId, r.employeeId)
-      const item = totals.get(key) ?? {
-        accountId: r.accountId,
-        partnerId: r.partnerId,
-        departmentId: r.departmentId,
-        projectId: r.projectId,
-        employeeId: r.employeeId,
-        netCents: 0,
-      }
+      const item = ensureItem(r.accountId, r.aux)
       item.netCents += toCents(r.debit ?? 0) - toCents(r.credit ?? 0)
-      totals.set(key, item)
     }
 
     const entities: InitialBalance[] = []
+    const writtenAux: Array<{ aux: AuxMap }> = []
+    const manualConflicts: string[] = []
+    const generatedAt = new Date()
     for (const item of totals.values()) {
       if (item.netCents === 0) continue
       const account = accountMap.get(item.accountId)
       if (!account) continue
+      const key = `${item.accountId}|${auxKeyOf(item.aux)}`
+      // 同键已有手工期初：保留人工数据，跳过该键并回传给前端提示
+      if (manualKeys.has(key)) {
+        manualConflicts.push(`${account.code} ${account.name}`)
+        continue
+      }
       entities.push(
-        this.initialBalanceRepo.create({
+        initialBalanceRepo.create({
+          companyId,
           fiscalYear: nextYear,
           accountId: account.id,
           accountCode: account.code,
@@ -675,12 +865,35 @@ export class ClosingService {
           employeeId: item.employeeId,
           direction: item.netCents > 0 ? BalanceDirection.DEBIT : BalanceDirection.CREDIT,
           amount: fromCents(Math.abs(item.netCents)),
+          // CL-04：打全来源标记，重跑时据此识别「系统生成的」并覆盖，人工录入的不动
+          sourceType: InitialBalanceSource.CARRIED_FORWARD,
+          carriedFromYear: year,
+          generatedAt,
+          generatedBy: operator.id,
           remark: `${year} 年末自动结转`,
         }),
       )
+      writtenAux.push({ aux: item.aux })
     }
-    if (entities.length) await this.initialBalanceRepo.save(entities)
-    return { created: entities.length, skipped: false }
+    if (entities.length) await initialBalanceRepo.save(entities)
+    if (entities.length) {
+      await this.auxValue.writeInitialAux(
+        manager,
+        companyId,
+        entities.map((e, i) => ({
+          id: e.id,
+          fiscalYear: e.fiscalYear,
+          accountId: e.accountId,
+          aux: auxIdsOf(writtenAux[i]?.aux),
+          auxNames: auxNamesOf(writtenAux[i]?.aux),
+        })),
+      )
+    }
+    return {
+      created: entities.length,
+      skipped: entities.length === 0 && manualConflicts.length > 0,
+      manualConflicts,
+    }
   }
 
   /**
@@ -703,7 +916,7 @@ export class ClosingService {
         Voucher,
         'v',
         'v.id = e.voucherId AND v.company_id = e.company_id AND v.period < :period AND v.status = :status',
-        { period, status: VoucherStatus.APPROVED },
+        { period, status: VoucherStatus.POSTED },
       )
       .where('e.accountId IN (:...accountIds)', { accountIds: profitAccountIds })
       .groupBy('v.period')
@@ -726,11 +939,16 @@ export class ClosingService {
   private async assertProfitCleared(
     period: number,
     profitAccountIds: string[],
+    manager?: EntityManager,
   ): Promise<void> {
     if (!profitAccountIds.length) return
     // 必须把刚生成的结转凭证算进来：结转分录本身就是为了把损益余额冲平，
     // 排除它去断言「余额为零」永远不成立（任何有损益发生额的期间都会被误拒）。
-    const raw = await this.entryRepo
+    // 事务内必须复用同一 manager，否则读到的是事务外的旧快照，断言恒成立却无意义
+    const entryRepo = manager
+      ? new CompanyScopedRepository(manager.getRepository(VoucherEntry), VoucherEntry)
+      : this.entryRepo
+    const raw = await entryRepo
       .createQueryBuilder('e')
       .select('SUM(e.debit)', 'debit')
       .addSelect('SUM(e.credit)', 'credit')
@@ -738,7 +956,7 @@ export class ClosingService {
         Voucher,
         'v',
         'v.id = e.voucherId AND v.company_id = e.company_id AND v.period <= :period AND v.status = :status',
-        { period, status: VoucherStatus.APPROVED },
+        { period, status: VoucherStatus.POSTED },
       )
       .where('e.accountId IN (:...accountIds)', { accountIds: profitAccountIds })
       .getRawOne<{ debit: number | string | null; credit: number | string | null }>()
@@ -751,15 +969,24 @@ export class ClosingService {
   }
 
   /** 当前期间的结转凭证（未作废） */
-  private async findClosingVoucher(period: number): Promise<Voucher | null> {
-    const list = await this.findClosingVouchers(period)
+  private async findClosingVoucher(
+    period: number,
+    manager?: EntityManager,
+  ): Promise<Voucher | null> {
+    const list = await this.findClosingVouchers(period, manager)
     if (!list.length) return null
     return list.sort((a, b) => b.voucherNo - a.voucherNo)[0]
   }
 
   /** 当前期间的所有结转凭证（损益结转 + 年末结转），未作废 */
-  private async findClosingVouchers(period: number): Promise<Voucher[]> {
-    const list = await this.voucherRepo.find({ where: { sourceType: VoucherSource.CLOSING } })
+  private async findClosingVouchers(
+    period: number,
+    manager?: EntityManager,
+  ): Promise<Voucher[]> {
+    const voucherRepo = manager
+      ? new CompanyScopedRepository(manager.getRepository(Voucher), Voucher)
+      : this.voucherRepo
+    const list = await voucherRepo.find({ where: { sourceType: VoucherSource.CLOSING } })
     return list
       .filter((v) => v.sourceId === String(period) && v.status !== VoucherStatus.CANCELLED)
       .sort((a, b) => b.voucherNo - a.voucherNo)
@@ -777,36 +1004,4 @@ export class ClosingService {
     return Array.from(periods).sort()
   }
 
-  private async loadAuxNames(
-    rows: Array<{
-      partnerId: string | null
-      departmentId: string | null
-      projectId: string | null
-      employeeId: string | null
-    }>,
-  ): Promise<{
-    partner: Map<string, string>
-    dept: Map<string, string>
-    project: Map<string, string>
-    employee: Map<string, string>
-  }> {
-    const partnerIds = Array.from(new Set(rows.map((r) => r.partnerId).filter(Boolean) as string[]))
-    const deptIds = Array.from(new Set(rows.map((r) => r.departmentId).filter(Boolean) as string[]))
-    const projectIds = Array.from(new Set(rows.map((r) => r.projectId).filter(Boolean) as string[]))
-    const employeeIds = Array.from(new Set(rows.map((r) => r.employeeId).filter(Boolean) as string[]))
-
-    const [partners, depts, projects, employees] = await Promise.all([
-      partnerIds.length ? this.partnerRepo.findBy({ id: In(partnerIds) }) : Promise.resolve([]),
-      deptIds.length ? this.deptRepo.findBy({ id: In(deptIds) }) : Promise.resolve([]),
-      projectIds.length ? this.projectRepo.findBy({ id: In(projectIds) }) : Promise.resolve([]),
-      employeeIds.length ? this.employeeRepo.findBy({ id: In(employeeIds) }) : Promise.resolve([]),
-    ])
-
-    return {
-      partner: new Map(partners.map((p: any) => [p.id, p.name])),
-      dept: new Map(depts.map((d: any) => [d.id, d.name])),
-      project: new Map(projects.map((p: any) => [p.id, p.name])),
-      employee: new Map(employees.map((e: any) => [e.id, e.name])),
-    }
-  }
 }

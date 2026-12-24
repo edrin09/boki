@@ -4,7 +4,8 @@ import { Repository } from 'typeorm'
 import { Company } from '../../entities/company.entity'
 import { UserCompany } from '../../entities/user-company.entity'
 import { Account } from '../../entities/account.entity'
-import { ACCOUNT_SEED, CATEGORY_LABELS, inferCategory } from '../../db/seeds/account.seed'
+import { ACCOUNT_SEED, CATEGORY_LABELS, KEEP, inferCategory } from '../../db/seeds/account.seed'
+import { seedDefaultReportItemMaps } from '../../common/report/report-item-map.catalog'
 import {
   DEFAULT_AUTO_POST_THRESHOLD,
   DEFAULT_SMALL_SCALE_VAT_RATE,
@@ -51,7 +52,7 @@ export class SetupService {
         vatRate: dto.taxpayerType === 'general' ? 0 : (dto.vatRate ?? DEFAULT_SMALL_SCALE_VAT_RATE),
         taxDeclareCycle: dto.taxDeclareCycle ?? 'month',
         autoPostThreshold: DEFAULT_AUTO_POST_THRESHOLD,
-        autoPostEnabled: 1,
+        autoPostEnabled: 0,
         legalPerson: dto.legalPerson?.trim() || null,
         industry: dto.industry?.trim() || null,
         address: dto.address?.trim() || null,
@@ -64,6 +65,7 @@ export class SetupService {
     )
 
     await this.seedTemplateAccounts(company.id)
+    await seedDefaultReportItemMaps(this.accountRepo.manager, company.id)
     await this.linkRepo.save(
       this.linkRepo.create({
         userId: operatorId,
@@ -107,7 +109,9 @@ export class SetupService {
             isBank: node.isBank ?? false,
             status: 1,
             sort: node.sort ?? order,
-            remark: null,
+            remark: node.remark ?? null,
+            // AC-07：建账时同样要打系统预置标记，否则首个账套的预置科目能被删除
+            isSystem: node.remark === KEEP,
           }),
         )
         count += 1

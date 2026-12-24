@@ -10,6 +10,7 @@ import {
   Max,
   MaxLength,
   Min,
+  MinLength,
   ValidateNested,
 } from 'class-validator'
 
@@ -40,6 +41,10 @@ export class SaveInitialBalanceDto {
   @IsOptional()
   @IsString()
   employeeId?: string
+
+  /** 通用辅助核算：{ code: valueId } 或 [{ dimensionCode, valueId }]；旧四字段仍兼容 */
+  @IsOptional()
+  aux?: Record<string, string | null> | Array<{ dimensionCode: string; valueId?: string | null }>
 
   @IsIn(['debit', 'credit'], { message: '余额方向不合法' })
   direction: 'debit' | 'credit'
@@ -77,6 +82,9 @@ export class BatchInitialBalanceItemDto {
   @IsString()
   employeeId?: string
 
+  @IsOptional()
+  aux?: Record<string, string | null> | Array<{ dimensionCode: string; valueId?: string | null }>
+
   @IsIn(['debit', 'credit'], { message: '余额方向不合法' })
   direction: 'debit' | 'credit'
 
@@ -89,6 +97,20 @@ export class BatchInitialBalanceItemDto {
   @IsString()
   @MaxLength(200)
   remark?: string
+}
+
+/** 解锁期初余额 DTO（IB-02）：必须填原因，写审计 */
+export class UnlockInitialBalanceDto {
+  @Type(() => Number)
+  @IsInt({ message: '会计年度必须为整数' })
+  @Min(1900, { message: '会计年度不合法' })
+  @Max(2999, { message: '会计年度不合法' })
+  fiscalYear: number
+
+  @IsString({ message: '解锁原因必须填写' })
+  @MinLength(2, { message: '解锁原因至少 2 个字' })
+  @MaxLength(200, { message: '解锁原因最多 200 个字' })
+  reason: string
 }
 
 /** 批量保存期初余额 DTO */

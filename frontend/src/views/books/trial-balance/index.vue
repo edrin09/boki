@@ -14,6 +14,7 @@
           {{ balanceText }}
         </el-tag>
         <el-button @click="onExport"><el-icon><Download /></el-icon>导出</el-button>
+        <el-button :loading="printing" @click="onPrint"><el-icon><Printer /></el-icon>打印 PDF</el-button>
       </div>
 
       <el-alert v-if="data && !data.balanced" type="warning" :closable="false" show-icon class="check-alert">
@@ -86,7 +87,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Search, Download, CircleCheckFilled, CircleCloseFilled } from '@element-plus/icons-vue'
+import { Search, Download, Printer, CircleCheckFilled, CircleCloseFilled } from '@element-plus/icons-vue'
 import { booksApi } from '@/api'
 import { currentPeriod, formatAmount, periodLabel, CATEGORY_LABELS, CATEGORY_TAG_TYPE } from '@/utils/format'
 import { exportExcel } from '@/utils/export'
@@ -96,6 +97,7 @@ const startPeriod = ref<number>(currentPeriod())
 const endPeriod = ref<number>(currentPeriod())
 const includeUnapproved = ref(false)
 const loading = ref(false)
+const printing = ref(false)
 const data = ref<any>(null)
 
 const balanceText = computed(() => {
@@ -143,6 +145,20 @@ function summaryMethod({ columns }: any) {
 }
 
 watch([startPeriod, endPeriod], load)
+
+async function onPrint() {
+  printing.value = true
+  try {
+    await booksApi.printPdf({
+      kind: 'trial-balance',
+      startPeriod: startPeriod.value,
+      endPeriod: endPeriod.value,
+      includeUnapproved: includeUnapproved.value ? true : undefined,
+    }, `试算平衡表_${endPeriod.value}.pdf`)
+  } finally {
+    printing.value = false
+  }
+}
 
 function onExport() {
   if (!data.value?.rows?.length) {

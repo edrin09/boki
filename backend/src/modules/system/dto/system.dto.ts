@@ -19,7 +19,7 @@ export class CleanLogsDto {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
-  @Min(0)
+  @Min(7, { message: '至少保留 7 天的日志' })
   keepDays?: number
 }
 

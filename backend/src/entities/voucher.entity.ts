@@ -1,4 +1,4 @@
-import { Column, Entity, Index } from 'typeorm'
+import { Column, DeleteDateColumn, Entity, Index } from 'typeorm'
 import { BaseEntity } from './base.entity'
 import { VoucherSource, VoucherStatus, VoucherWord } from '../common/enums'
 import { decimalTransformer } from '../common/transformers/decimal.transformer'
@@ -8,6 +8,7 @@ import { decimalTransformer } from '../common/transformers/decimal.transformer'
  */
 @Entity('fin_voucher')
 @Index('uk_voucher_period_no', ['companyId', 'period', 'word', 'voucherNo'], { unique: true })
+@Index('idx_voucher_source', ['companyId', 'sourceType', 'sourceId'])
 export class Voucher extends BaseEntity {
   @Index('idx_voucher_company')
   @Column({ name: 'company_id', type: 'varchar', length: 36, default: '' })
@@ -50,7 +51,7 @@ export class Voucher extends BaseEntity {
   })
   creditTotal: number
 
-  @Column({ length: 10, default: 'draft', comment: '状态：draft/approved/cancelled' })
+  @Column({ length: 10, default: 'draft', comment: '状态：draft/approved/posted/cancelled' })
   status: VoucherStatus | string
 
   @Column({ type: 'int', default: 0, comment: '附单据数' })
@@ -74,8 +75,9 @@ export class Voucher extends BaseEntity {
   @Column({ length: 20, default: 'manual', comment: '来源：manual/cash_bank/ar_ap/income_expense' })
   sourceType: VoucherSource | string
 
-  @Column({ name: 'source_id', type: 'varchar', nullable: true, comment: '来源单据ID' })
-  sourceId: string | null
+  /** VO-16：来源单据ID 非空，手工/红冲凭证固定 'MANUAL'，系统单据写真实主单据 ID */
+  @Column({ name: 'source_id', type: 'varchar', default: 'MANUAL', comment: '来源单据ID（手工为 MANUAL）' })
+  sourceId: string
 
   @Column({ name: 'created_by', type: 'varchar', nullable: true, comment: '制单人ID' })
   createdBy: string | null
@@ -91,4 +93,55 @@ export class Voucher extends BaseEntity {
 
   @Column({ name: 'approved_at', type: 'datetime', nullable: true })
   approvedAt: Date | null
+
+  // ==================== 记账留痕（VO-09）====================
+  // 记账 = 过账进入账簿；approved 只是审核通过，不代表已影响余额。
+  @Column({ name: 'posted_by', type: 'varchar', nullable: true, comment: '记账操作人ID' })
+  postedBy: string | null
+
+  @Column({ name: 'posted_by_name', length: 50, nullable: true, comment: '记账操作人姓名' })
+  postedByName: string | null
+
+  @Column({ name: 'posted_at', type: 'datetime', nullable: true, comment: '记账时间' })
+  postedAt: Date | null
+
+  // ==================== 反审核留痕（VO-04/AU-01）====================
+  // 反审核不清空 approvedBy/approvedByName/approvedAt：审核人属于历史事实，
+  // 清空会让「谁审核过」永久丢失。语义约定：approvedBy = 最近一次审核人。
+
+  @Column({ name: 'unapproved_by', type: 'varchar', nullable: true, comment: '反审核操作人ID' })
+  unapprovedBy: string | null
+
+  @Column({ name: 'unapproved_by_name', length: 50, nullable: true, comment: '反审核操作人姓名' })
+  unapprovedByName: string | null
+
+  @Column({ name: 'unapproved_at', type: 'datetime', nullable: true, comment: '反审核时间' })
+  unapprovedAt: Date | null
+
+  @Column({ name: 'unapprove_reason', length: 200, nullable: true, comment: '反审核原因' })
+  unapproveReason: string | null
+
+  // ==================== 作废留痕（VO-08）====================
+  // 作废原因写独立字段，不再拼进 remark（拼 remark 会污染凭证说明，且无法结构化查询）
+
+  @Column({ name: 'cancel_reason', length: 200, nullable: true, comment: '作废原因' })
+  cancelReason: string | null
+
+  @Column({ name: 'cancelled_by', type: 'varchar', nullable: true, comment: '作废操作人ID' })
+  cancelledBy: string | null
+
+  @Column({ name: 'cancelled_at', type: 'datetime', nullable: true, comment: '作废时间' })
+  cancelledAt: Date | null
+
+  // ==================== 软删除（VO-05/AU-02）====================
+  // 凭证改为软删除：物理删除会让凭证号出现空洞却查不到痕迹，
+  // 断号检查（GET /vouchers/number-check）正是靠 deleted_at 判断「这个号是被删了还是从来没存在」。
+  // 注意：@DeleteDateColumn 让 TypeORM 自动给所有 select 追加 deleted_at IS NULL，
+  // 取号（MAX(voucherNo)）必须显式 .withDeleted()，否则删掉的号会被重复使用。
+
+  @DeleteDateColumn({ name: 'deleted_at', type: 'datetime', nullable: true, comment: '删除时间（软删除）' })
+  deletedAt: Date | null
+
+  @Column({ name: 'deleted_by', type: 'varchar', nullable: true, comment: '删除操作人ID' })
+  deletedBy: string | null
 }

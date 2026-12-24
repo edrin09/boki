@@ -176,10 +176,10 @@ namespace BokiShell
             psi.EnvironmentVariables["UPLOAD_DIR"] = AppPaths.Uploads;
             psi.EnvironmentVariables["WEB_DIST_DIR"] = webDir;
             psi.EnvironmentVariables["JWT_SECRET"] = jwtSecret;
-            psi.EnvironmentVariables["JWT_EXPIRES_IN"] = "8h";
-            psi.EnvironmentVariables["CORS_ORIGIN"] = "*";
+            psi.EnvironmentVariables["JWT_EXPIRES_IN"] = "2h";
+            psi.EnvironmentVariables["CORS_ORIGIN"] = "http://127.0.0.1:" + port + ",http://localhost:" + port;
             psi.EnvironmentVariables["INIT_ADMIN_USERNAME"] = "admin";
-            psi.EnvironmentVariables["INIT_ADMIN_PASSWORD"] = "123456";
+            psi.EnvironmentVariables["INIT_ADMIN_PASSWORD"] = "";
             psi.EnvironmentVariables["INIT_ADMIN_NICKNAME"] = "系统管理员";
             psi.EnvironmentVariables["APP_TITLE"] = Brand.AppTitle;
             psi.EnvironmentVariables["OFFICIAL_SITE"] = Brand.OfficialSite;
@@ -189,7 +189,7 @@ namespace BokiShell
             psi.EnvironmentVariables["CONTACT_WECHAT"] = Brand.Wechat;
         }
 
-        /// <summary>端口是否可绑定（后端监听 0.0.0.0）</summary>
+        /// <summary>端口是否可绑定（默认后端仅监听 127.0.0.1）</summary>
         public static bool IsPortFree(int port)
         {
             TcpListener listener = null;

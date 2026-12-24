@@ -13,6 +13,7 @@ import { ClassifyRule } from '../../entities/classify-rule.entity'
 import { FixedExpense } from '../../entities/fixed-expense.entity'
 import { CashFlow, IncomeExpense, WriteOff } from '../../entities/business.entity'
 import { InjectRepository } from '@nestjs/typeorm'
+import { IsNull } from 'typeorm'
 import type { Repository } from 'typeorm'
 import { buildTree, collectDescendantIds, sortTree } from '../../common/utils/tree.util'
 import { AccountCategory, BalanceDirection, VoucherStatus } from '../../common/enums'
@@ -20,6 +21,9 @@ import { fromCents, toCents } from '../../common/utils/money.util'
 import { collectAccountReferences, registerAccountReference } from './account-reference.registry'
 import { CompanyScopedRepository } from '../../common/company/company.repository'
 import { InjectCompanyRepo } from '../../common/company/company-repo.decorator'
+import { SystemService } from '../system/system.service'
+import { AuxValueService } from '../aux/aux-value.service'
+import type { CurrentUser } from '../../common/interfaces/jwt-payload.interface'
 import type {
   CreateAccountDto,
   UpdateAccountDto,
@@ -59,6 +63,8 @@ export class AccountsService {
     @InjectRepository(IncomeExpense) private readonly incomeExpenseRepo: Repository<IncomeExpense>,
     @InjectRepository(CashFlow) private readonly cashFlowRepo: Repository<CashFlow>,
     @InjectRepository(WriteOff) private readonly writeOffRepo: Repository<WriteOff>,
+    private readonly systemService: SystemService,
+    private readonly auxValue: AuxValueService,
   ) {
     // 内核自有的引用来源；插件可通过同一注册表追加（如收支单、核销记录）
     registerAccountReference({
@@ -79,8 +85,15 @@ export class AccountsService {
     // 以下四项按「科目编码」或「科目 ID」引用，业务表不产生分录，属于间接引用
     registerAccountReference({
       id: 'core:classify-rule',
-      label: '归类规则',
-      count: (account) => this.classifyRuleRepo.count({ where: { targetAccountCode: account.code } }),
+      label: '票据归类规则',
+      count: async (account) => {
+        // CB-10：优先按 targetAccountId 稳定引用统计；旧规则（target_account_id 为空）回退按编码统计
+        const byId = await this.classifyRuleRepo.count({ where: { targetAccountId: account.id } })
+        const byLegacyCode = await this.classifyRuleRepo.count({
+          where: { targetAccountId: IsNull(), targetAccountCode: account.code },
+        })
+        return byId + byLegacyCode
+      },
     })
     registerAccountReference({
       id: 'core:fixed-expense',
@@ -227,6 +240,7 @@ export class AccountsService {
     }
     const exists = await this.accountRepo.findOne({ where: { code } })
     if (exists) throw new ConflictException(`科目编码「${code}」已存在`)
+    const auxiliaryTypes = await this.auxValue.validateAuxiliaryTypes(dto.auxiliaryTypes)
 
     const account = this.accountRepo.create({
       code,
@@ -237,7 +251,7 @@ export class AccountsService {
       direction,
       parentId: parent?.id ?? null,
       isLeaf: true,
-      auxiliaryTypes: dto.auxiliaryTypes?.length ? (dto.auxiliaryTypes as any) : null,
+      auxiliaryTypes: auxiliaryTypes as any,
       isCash: dto.isCash ?? false,
       isBank: dto.isBank ?? false,
       status: 1,
@@ -249,6 +263,24 @@ export class AccountsService {
     if (parent) {
       await this.accountRepo.update({ id: parent.id }, { isLeaf: false })
     }
+    // AU-03：科目新增留痕（结构化 after 值）
+    await this.systemService.recordChange({
+      entityType: 'account',
+      recordId: saved.id,
+      action: '新增科目',
+      module: 'account',
+      method: 'POST',
+      path: '/accounts',
+      after: {
+        code: saved.code,
+        name: saved.name,
+        fullName: saved.fullName,
+        category: saved.category,
+        direction: saved.direction,
+        isCash: saved.isCash,
+        isBank: saved.isBank,
+      },
+    })
     return saved
   }
 
@@ -289,16 +321,40 @@ export class AccountsService {
     return String(max + 1)
   }
 
-  async update(id: string, dto: UpdateAccountDto): Promise<Account> {
+  /**
+   * 编辑科目。
+   *
+   * AC-01：余额方向是科目最底层的语义——它决定报表里该科目余额落在借方列还是贷方列，
+   * 也决定结平判断。科目一旦有凭证分录或期初余额，改方向会让历史数据的方向解释整体翻转
+   * （借方余额突然被当成贷方），报表立刻不平且无法自动修复。因此这类科目禁止改方向，
+   * 只能「停用后新建科目 + 做余额转移凭证」。
+   */
+  async update(id: string, dto: UpdateAccountDto, operator?: CurrentUser): Promise<Account> {
     const account = await this.findOne(id)
+    const beforeSnapshot = {
+      code: account.code,
+      name: account.name,
+      fullName: account.fullName,
+      direction: account.direction,
+      auxiliaryTypes: account.auxiliaryTypes,
+      isCash: account.isCash,
+      isBank: account.isBank,
+      sort: account.sort,
+      remark: account.remark,
+    }
     const nameChanged = dto.name !== undefined && dto.name !== account.name
 
-    if (dto.name !== undefined) account.name = dto.name
-    if (dto.direction !== undefined) {
+    if (dto.direction !== undefined && dto.direction !== account.direction) {
+      await this.assertDirectionMutable(account, dto.direction as BalanceDirection, operator)
       account.direction = dto.direction as BalanceDirection
     }
+    if (dto.name !== undefined) account.name = dto.name
     if (dto.auxiliaryTypes !== undefined) {
-      account.auxiliaryTypes = dto.auxiliaryTypes.length ? (dto.auxiliaryTypes as any) : null
+      const nextTypes = await this.auxValue.validateAuxiliaryTypes(
+        dto.auxiliaryTypes,
+        (account.auxiliaryTypes ?? []) as unknown as string[],
+      )
+      account.auxiliaryTypes = nextTypes as any
     }
     if (dto.isCash !== undefined) account.isCash = dto.isCash
     if (dto.isBank !== undefined) account.isBank = dto.isBank
@@ -309,7 +365,72 @@ export class AccountsService {
     if (nameChanged) {
       await this.refreshFullNames(saved)
     }
+    // AU-03：科目修改留痕前后值
+    await this.systemService.recordChange({
+      entityType: 'account',
+      recordId: id,
+      action: '修改科目',
+      module: 'account',
+      method: 'PUT',
+      path: `/accounts/${id}`,
+      userId: operator?.sub ?? null,
+      username: operator?.nickname || operator?.sub || null,
+      before: beforeSnapshot,
+      after: {
+        code: saved.code,
+        name: saved.name,
+        fullName: saved.fullName,
+        direction: saved.direction,
+        auxiliaryTypes: saved.auxiliaryTypes,
+        isCash: saved.isCash,
+        isBank: saved.isBank,
+        sort: saved.sort,
+        remark: saved.remark,
+      },
+    })
     return saved
+  }
+
+  /**
+   * 余额方向变更闸门（AC-01）。
+   *
+   * 两个条件任一成立即拒绝：① 已有凭证分录；② 在 fin_initial_balance 有期初行
+   * （任意年度、任意辅助核算组合）。拒绝时写一条审计，便于事后追溯谁试图改过。
+   */
+  private async assertDirectionMutable(
+    account: Account,
+    next: BalanceDirection,
+    operator?: CurrentUser,
+  ): Promise<void> {
+    const used = await this.entryRepo.count({ where: { accountId: account.id } })
+    const initialUsed = await this.initialBalanceRepo.count({ where: { accountId: account.id } })
+    if (used === 0 && initialUsed === 0) return
+
+    const reason =
+      `科目「${account.fullName}」已有凭证或期初余额，余额方向不可修改；` +
+      '如需调整请停用后新建科目并做余额转移凭证'
+
+    await this.systemService.record({
+      userId: operator?.sub ?? null,
+      username: operator?.nickname || operator?.sub || null,
+      module: 'account',
+      action: '拒绝修改科目余额方向',
+      method: 'PUT',
+      path: `/accounts/${account.id}`,
+      params: JSON.stringify({
+        accountId: account.id,
+        code: account.code,
+        name: account.fullName,
+        from: account.direction,
+        to: next,
+        voucherEntries: used,
+        initialBalances: initialUsed,
+      }),
+      success: false,
+      errorMsg: reason,
+    })
+
+    throw new BadRequestException(reason)
   }
 
   /**
@@ -381,7 +502,7 @@ export class AccountsService {
         Voucher,
         'v',
         'v.id = e.voucherId AND v.company_id = e.company_id AND v.status = :status',
-        { status: VoucherStatus.APPROVED },
+        { status: VoucherStatus.POSTED },
       )
       .where('e.accountId = :accountId', { accountId: account.id })
       .getRawOne<{ debit: number | string | null; credit: number | string | null }>()
@@ -391,8 +512,35 @@ export class AccountsService {
     return account.direction === BalanceDirection.DEBIT ? cents : -cents
   }
 
-  async remove(id: string): Promise<{ message: string }> {
+  /**
+   * 删除科目。
+   *
+   * AC-07：系统预置科目（is_system=1）只允许停用、不允许删除。预置科目是报表模板、
+   * 结转规则、税务口径的锚点，删掉后（即使当期无引用）后续结账/出表会找不到科目，
+   * 而且老账套的历史数据也无法再对应回来。这类科目要「退出使用」应走禁用。
+   */
+  async remove(id: string, operator?: CurrentUser): Promise<{ message: string }> {
     const account = await this.findOne(id)
+
+    if (account.isSystem) {
+      const reason = `科目「${account.fullName}」是系统预置科目，可停用不可删除；如不再使用请改为「禁用」`
+      await this.systemService.record({
+        userId: operator?.sub ?? null,
+        username: operator?.nickname || operator?.sub || null,
+        module: 'account',
+        action: '拒绝删除系统预置科目',
+        method: 'DELETE',
+        path: `/accounts/${account.id}`,
+        params: JSON.stringify({
+          accountId: account.id,
+          code: account.code,
+          name: account.fullName,
+        }),
+        success: false,
+        errorMsg: reason,
+      })
+      throw new BadRequestException(reason)
+    }
 
     const all = await this.accountRepo.find()
     const descendants = collectDescendantIds(all, id)
@@ -420,6 +568,24 @@ export class AccountsService {
         await this.accountRepo.update({ id: account.parentId }, { isLeaf: true })
       }
     }
+    // AU-03：科目删除留痕（记录删除前快照）
+    await this.systemService.recordChange({
+      entityType: 'account',
+      recordId: id,
+      action: '删除科目',
+      module: 'account',
+      method: 'DELETE',
+      path: `/accounts/${id}`,
+      userId: operator?.sub ?? null,
+      username: operator?.nickname || operator?.sub || null,
+      before: {
+        code: account.code,
+        name: account.name,
+        fullName: account.fullName,
+        category: account.category,
+        direction: account.direction,
+      },
+    })
     return { message: '删除成功' }
   }
 

@@ -38,8 +38,16 @@ const serverDir = path.join(resources, 'server')
 const PORT = Number(process.env.VERIFY_PORT || 19300)
 const BASE = `http://127.0.0.1:${PORT}/api`
 
-/** 出厂必装插件：多公司（建账入口）+ 语音助手（统一 AI 入口，自动带出 ai / ocr / hr / ai-runtime） */
-const MARKET_INSTALL = ['multi-company', 'voice']
+/** 出厂必装插件（随包内置）：多公司（建账入口）无需从市场安装 */
+const BUNDLED_PLUGIN_IDS = ['iam', 'multi-company', 'banks']
+/** 附加验证插件：从市场安装语音助手（带 ai / ocr / hr / ai-runtime）跑 OCR/ASR 全链路 */
+const MARKET_INSTALL = ['voice']
+
+// IC-07/SE-06：新库管理员初始密码须满足密码策略（≥8 位、≥3 类字符、不含用户名），
+// 首次登录强制改密后才放行业务接口；CORS 须显式白名单（禁止通配符 *）。
+const ADMIN_USERNAME = process.env.VERIFY_ADMIN_USERNAME || 'admin'
+const ADMIN_PASSWORD_INITIAL = process.env.VERIFY_ADMIN_PASSWORD_INITIAL || 'VerifyInit#9xQ2mZp7'
+const ADMIN_PASSWORD = process.env.VERIFY_ADMIN_PASSWORD || 'VerifyDone#7kR4vNt9'
 
 let passed = 0
 let failed = 0
@@ -120,6 +128,18 @@ function waitReady(timeoutMs) {
 }
 
 const unwrap = (b) => (b && typeof b === 'object' && 'data' in b ? b.data : b)
+
+/**
+ * 递归复制目录（用于铺内置插件到临时数据目录）。
+ */
+function copyDir(src, dst) {
+  fs.mkdirSync(dst, { recursive: true })
+  for (const name of fs.readdirSync(src, { withFileTypes: true })) {
+    const sp = path.join(src, name.name)
+    const dp = path.join(dst, name.name)
+    if (name.isDirectory()) { copyDir(sp, dp) } else { fs.copyFileSync(sp, dp) }
+  }
+}
 
 /**
  * 远程市场可达性前置检查。
@@ -241,12 +261,15 @@ async function main() {
     process.exit(1)
   }
 
-  // 出厂包必须是零插件：带着种子目录就等于把「自己的包」当市场，配置问题永远暴露不出来
+  // PL-06：出厂包随包内置 iam/multi-company/banks 基础功能插件
+  const bundledCheck = [
+    ...BUNDLED_PLUGIN_IDS.map((id) => path.join(serverDir, 'data', 'plugins', id)),
+  ].every((dir) => fs.existsSync(dir))
+  check('出厂已内置基础功能插件', bundledCheck, BUNDLED_PLUGIN_IDS.join(', '))
   const leaked = [
-    path.join(serverDir, 'data', 'plugins'),
     path.join(serverDir, 'marketplace'),
   ].filter((dir) => fs.existsSync(dir))
-  check('打包产物不含随包插件/本地市场目录', leaked.length === 0, leaked.join(', '))
+  check('打包产物不含本地市场目录', leaked.length === 0, leaked.join(', '))
 
   const marketConfig = require(path.join(desktopDir, 'src', 'marketplace.js'))
   check('出厂已预置远程插件市场地址', Boolean(marketConfig.url), marketConfig.url || '未配置')
@@ -255,9 +278,17 @@ async function main() {
   const marketUrl = process.env.VERIFY_MARKET_URL || marketConfig.url
 
   const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'financial-verify-'))
-  // 全新安装 = 插件目录为空（不铺任何种子）
+  // 全新安装：铺内置插件（iam/multi-company/banks + state.json），与真实安装行为一致
+  const seedPluginsDir = path.join(serverDir, 'data', 'plugins')
   const pluginsDir = path.join(dataRoot, 'plugins')
   fs.mkdirSync(pluginsDir, { recursive: true })
+  if (fs.existsSync(seedPluginsDir)) {
+    for (const id of fs.readdirSync(seedPluginsDir, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith('.')).map((d) => d.name)) {
+      copyDir(path.join(seedPluginsDir, id), path.join(pluginsDir, id))
+    }
+    const seedState = path.join(seedPluginsDir, 'state.json')
+    if (fs.existsSync(seedState)) fs.copyFileSync(seedState, path.join(pluginsDir, 'state.json'))
+  }
   console.log(`临时数据目录: ${dataRoot}`)
   console.log(`验证端口: ${PORT}\n`)
 
@@ -270,8 +301,10 @@ async function main() {
     UPLOAD_DIR: path.join(dataRoot, 'data', 'uploads'),
     WEB_DIST_DIR: path.join(resources, 'web'),
     JWT_SECRET: 'verify-only-secret-not-for-production',
-    JWT_EXPIRES_IN: '8h',
-    CORS_ORIGIN: '*',
+    JWT_EXPIRES_IN: '2h',
+    CORS_ORIGIN: `http://127.0.0.1:${PORT},http://localhost:${PORT}`,
+    INIT_ADMIN_USERNAME: ADMIN_USERNAME,
+    INIT_ADMIN_PASSWORD: ADMIN_PASSWORD_INITIAL,
     // 与 desktop/shell/BackendProcess.cs 的环境变量保持一致：可写插件目录 + 依赖解析链 + 远程市场
     BOKI_PLUGINS_DIR: pluginsDir,
     NODE_PATH: path.join(serverDir, 'node_modules'),
@@ -337,13 +370,32 @@ async function main() {
     check('根路径返回前端页面', root.status === 200 && root.text.includes('<div id="app">'), `status=${root.status}`)
 
     console.log('\n[3/6] 认证与种子数据（零插件）')
-    const login = await request('/auth/login', { method: 'POST', body: { username: 'admin', password: '123456' } })
-    const loginToken = login.status === 200 || login.status === 201 ? unwrap(login.json)?.accessToken : null
-    check('管理员可登录（种子数据已初始化）', Boolean(loginToken), `status=${login.status}`)
+    const login = await request('/auth/login', { method: 'POST', body: { username: ADMIN_USERNAME, password: ADMIN_PASSWORD_INITIAL } })
+    const loginData = unwrap(login.json)
+    const initialToken = login.status === 200 || login.status === 201 ? loginData?.accessToken : null
+    check('管理员可登录（种子数据已初始化）', Boolean(initialToken), `status=${login.status}`)
+    check('首次登录已标记强制改密', loginData?.mustChangePassword === true, `mustChangePassword=${loginData?.mustChangePassword}`)
+
+    const changed = initialToken
+      ? await request('/auth/change-password', {
+          method: 'POST',
+          token: initialToken,
+          body: { oldPassword: ADMIN_PASSWORD_INITIAL, newPassword: ADMIN_PASSWORD },
+        })
+      : { status: 0, json: null }
+    check('首次登录强制改密成功', changed.status === 200,
+      changed.status === 200 ? '已改为验证专用强密码' : `status=${changed.status} ${(changed.text || '').slice(0, 160)}`)
+
+    const reloginAfterChange = await request('/auth/login', { method: 'POST', body: { username: ADMIN_USERNAME, password: ADMIN_PASSWORD } })
+    const afterChangeData = unwrap(reloginAfterChange.json)
+    const loginToken = reloginAfterChange.status === 200 || reloginAfterChange.status === 201 ? afterChangeData?.accessToken : null
+    check('改密后可用新密码登录且不再强制改密', Boolean(loginToken) && afterChangeData?.mustChangePassword === false,
+      `status=${reloginAfterChange.status} mustChangePassword=${afterChangeData?.mustChangePassword}`)
 
     const plugins0 = loginToken ? await request('/plugins', { token: loginToken }) : { status: 0, json: null }
-    check('新客户端插件为空', plugins0.status === 200 && (unwrap(plugins0.json) ?? []).length === 0,
-      `已安装 ${(unwrap(plugins0.json) ?? []).length} 个`)
+    const plugins0Data = unwrap(plugins0.json) ?? []
+    check('新客户端内置插件已加载', plugins0.status === 200 && plugins0Data.length >= BUNDLED_PLUGIN_IDS.length,
+      `已安装 ${plugins0Data.length} 个，内置：${BUNDLED_PLUGIN_IDS.join(', ')}`)
 
     console.log('\n[4/6] 远程插件市场（唯一插件来源）')
     const status = loginToken ? await request('/market/remote/status', { token: loginToken }) : { status: 0, json: null }
@@ -371,7 +423,7 @@ async function main() {
 
     await stop()
     await start('安装插件后')
-    const relogin = await request('/auth/login', { method: 'POST', body: { username: 'admin', password: '123456' } })
+    const relogin = await request('/auth/login', { method: 'POST', body: { username: ADMIN_USERNAME, password: ADMIN_PASSWORD } })
     const token0 = relogin.status === 200 ? unwrap(relogin.json)?.accessToken : null
     const installedNow = token0 ? unwrap((await request('/plugins', { token: token0 })).json) ?? [] : []
     check('重启后插件已加载', new Set(installedNow.map((p) => p.manifest.id)).size >= MARKET_INSTALL.length,
@@ -431,7 +483,10 @@ async function main() {
         ? receiptsTestLegacy
         : null
     if (receiptsTestPath) {
-      const result = spawnSync(process.execPath, [receiptsTestPath, BASE], { encoding: 'utf8' })
+      const result = spawnSync(process.execPath, [receiptsTestPath, BASE], {
+        encoding: 'utf8',
+        env: { ...process.env, SMOKE_USERNAME: ADMIN_USERNAME, SMOKE_PASSWORD: ADMIN_PASSWORD },
+      })
       const output = `${result.stdout || ''}${result.stderr || ''}`
       const tail = output.split('\n').filter((l) => /通过|失败|PASS|FAIL|✓|✗/.test(l)).slice(-6).join('\n')
       check('票据上传识别端到端', result.status === 0, tail || `退出码 ${result.status}`)

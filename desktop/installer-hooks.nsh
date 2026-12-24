@@ -99,8 +99,22 @@ FunctionEnd
 ; parameters, got 4"——NSIS 的 '' 不是转义而是「闭合+重开」，会把一条命令切成
 ; 4 个参数；且单引号串的运行时变量展开行为不可靠，$INSTDIR 可能原样透传给
 ; PowerShell 导致排除项静默失效。双引号 + $\" 是上一次真实打包编译通过的形式。
-; 无权限 / 系统未启用 Defender 时静默失败，不影响安装结果。
+; 权限修复失败会中止安装；Defender 排除项无权限或未启用时静默失败。
 !macro customInstall
+  ; Program Files 中的应用以管理员令牌完成安装后，结束页可能直接继承提权令牌
+  ; 启动 BOKI。SQLite 会在 ProgramData 下创建由 Administrators 拥有的 -wal/-shm，
+  ; 此后普通令牌启动会报 "attempt to write a readonly database"。覆盖安装时在
+  ; 启动前给现有目录树和后续新文件补齐当前用户的可继承完全控制权限。
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\installer-repair-data-permissions.ps1" "installer-repair-data-permissions.ps1"
+  DetailPrint "正在修复 BOKI 数据目录写入权限…"
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\installer-repair-data-permissions.ps1"'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "无法修复 BOKI 数据目录权限（$0）。请确认当前账户可以写入 C:\ProgramData\BOKI 后重试安装。"
+    Abort
+  ${EndIf}
+
   nsExec::ExecToLog "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"Add-MpPreference -ExclusionPath '$INSTDIR' -ErrorAction SilentlyContinue$\""
 !macroend
 

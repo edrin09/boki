@@ -9,6 +9,28 @@
         class="copy-tip"
         title="当前为复制模式：已按原凭证预填分录，保存后会生成一张全新的凭证，不会修改原凭证。"
       />
+      <el-alert
+        v-if="basicStore.requiredError"
+        type="error"
+        show-icon
+        :closable="false"
+        class="basic-tip"
+        :title="`${basicStore.requiredError}。科目/辅助核算维度加载失败，暂无法完整录入，请重试。`"
+      >
+        <el-button size="small" type="danger" plain @click="retryBasic">重试加载基础数据</el-button>
+      </el-alert>
+      <el-alert
+        v-if="basicStore.unavailableKinds.length"
+        type="warning"
+        show-icon
+        :closable="false"
+        class="basic-tip"
+        :title="`以下扩展基础数据暂不可用：${basicStore.unavailableLabels.join('、')}（对应插件未启用或接口异常）。不影响内核科目与凭证录入，涉及这些档案的辅助核算将无法选择。`"
+      >
+        <div v-if="basicStore.unavailable.banks" class="aux-disabled-tag">
+          资金账户不可用：库存现金、银行存款等资金科目需先在「资金账户」中绑定科目后才能保存分录，当前请使用其他非资金科目，或启用对应插件后重试。
+        </div>
+      </el-alert>
       <!-- 凭证头 -->
       <div class="voucher-head">
         <el-form :inline="true" class="voucher-head__form">
@@ -39,10 +61,10 @@
             <th style="width: 46px">行</th>
             <th style="width: 200px">摘要</th>
             <th style="width: 260px">会计科目</th>
-            <th style="width: 150px">往来单位</th>
-            <th style="width: 120px">部门</th>
-            <th style="width: 120px">项目</th>
-            <th style="width: 130px">员工</th>
+            <th v-for="d in auxColumns" :key="d.code" :style="{ width: auxColWidth(d.code) }">
+              {{ d.name }}
+              <span v-if="d.disabled" class="aux-disabled-tag">（未启用）</span>
+            </th>
             <th style="width: 140px">借方金额</th>
             <th style="width: 140px">贷方金额</th>
             <th style="width: 56px">操作</th>
@@ -74,66 +96,24 @@
                 </el-select>
               </div>
             </td>
-            <td>
+            <td v-for="d in auxColumns" :key="d.code">
               <div class="cell">
+                <div v-if="d.disabled" class="aux-disabled-cell" :title="d.disabled">
+                  {{ d.disabled }}
+                </div>
                 <el-select
-                  v-if="auxOf(entry).includes('partner') || !!entry.partnerId || isEditableAux"
-                  v-model="entry.partnerId"
+                  v-else-if="showAuxCell(entry, d.code)"
+                  v-model="entry.aux[d.code]"
                   filterable
                   clearable
-                  :placeholder="auxOf(entry).includes('partner') ? '必选' : '可选'"
-                  style="width: 100%"
-                >
-                  <el-option v-for="p in basicStore.partners" :key="p.id" :label="p.name" :value="p.id" />
-                </el-select>
-                <span v-else class="text-muted">-</span>
-              </div>
-            </td>
-            <td>
-              <div class="cell">
-                <el-select
-                  v-if="auxOf(entry).includes('department') || !!entry.departmentId || taggable(entry) || isEditableAux"
-                  v-model="entry.departmentId"
-                  filterable
-                  clearable
-                  :placeholder="auxOf(entry).includes('department') ? '必选' : '可选'"
-                  style="width: 100%"
-                >
-                  <el-option v-for="d in basicStore.departments" :key="d.id" :label="d.name" :value="d.id" />
-                </el-select>
-                <span v-else class="text-muted">-</span>
-              </div>
-            </td>
-            <td>
-              <div class="cell">
-                <el-select
-                  v-if="auxOf(entry).includes('project') || !!entry.projectId || isEditableAux"
-                  v-model="entry.projectId"
-                  filterable
-                  clearable
-                  :placeholder="auxOf(entry).includes('project') ? '必选' : '可选'"
-                  style="width: 100%"
-                >
-                  <el-option v-for="p in basicStore.projects" :key="p.id" :label="p.name" :value="p.id" />
-                </el-select>
-                <span v-else class="text-muted">-</span>
-              </div>
-            </td>
-            <td>
-              <div class="cell">
-                <el-select
-                  v-if="auxOf(entry).includes('employee') || !!entry.employeeId || taggable(entry) || isEditableAux"
-                  v-model="entry.employeeId"
-                  filterable
-                  clearable
-                  :placeholder="auxOf(entry).includes('employee') ? '必选' : '可选'"
+                  :placeholder="auxRequired(entry, d.code) ? '必选' : '可选'"
                   style="width: 100%"
                 >
                   <el-option
-                    v-for="e in employeeOptions"
-                    :key="e.id"
-                    :label="e.name"
-                    :value="e.id"
+                    v-for="item in auxOptions(d.code)"
+                    :key="item.id"
+                    :label="item.name"
+                    :value="item.id"
                   />
                 </el-select>
                 <span v-else class="text-muted">-</span>
@@ -216,7 +196,7 @@
         :closable="false"
         show-icon
         class="voucher-tip"
-        title="记账规则：每张凭证至少两条分录，且借方合计必须等于贷方合计；科目声明了辅助核算的，对应往来单位/部门/项目/员工必须选择。费用、成本、收入类科目可另挂部门与员工用于按部门、按人分析（非必填）；如需强制必填，请到「设置-会计科目」勾选对应辅助核算。"
+        title="记账规则：每张凭证至少两条分录，且借方合计必须等于贷方合计；科目声明了辅助核算的，对应维度必须选择。费用、成本、收入类科目可另挂部门与员工用于按部门、按人分析（非必填）；如需强制必填，请到「设置-会计科目」勾选对应辅助核算。"
       />
     </div>
   </div>
@@ -240,10 +220,8 @@ const basicStore = useBasicStore()
 interface EntryRow {
   summary: string
   accountId: string
-  partnerId: string
-  departmentId: string
-  projectId: string
-  employeeId: string
+  /** 通用辅助核算值：维度编码 code -> 档案值 id（含旧四维，提交时另镜像旧字段兼容） */
+  aux: Record<string, string>
   debit: number
   credit: number
 }
@@ -253,10 +231,10 @@ const editId = ref<string>((route.query.id as string) ?? '')
 const copyFrom = ref<string>((route.query.copyFrom as string) ?? '')
 const isCopy = computed(() => !!copyFrom.value)
 /**
- * 编辑态允许补挂任意辅助核算维度。
+ * 编辑态允许补挂任意已启用的辅助核算维度。
  * 背景：历史凭证的分录可能挂了「科目当前未声明」的辅助核算（如银行存款挂项目），
  * 若仅按 auxOf(entry) 控制下拉框显隐，一旦该值为空，用户就再也无法补挂回去。
- * 编辑态统一暴露四个维度入口，避免「辅助核算加不上去」；必填校验仍由 validate() 按科目声明执行。
+ * 编辑态统一暴露全部已启用维度入口；必填校验仍由 validate() 按科目声明执行。
  */
 const isEditableAux = computed(() => !!editId.value)
 
@@ -273,8 +251,6 @@ const entries = ref<EntryRow[]>([
 ])
 
 const accountOptions = ref<any[]>([])
-/** 员工辅助核算选项（其他应收款-员工往来等科目必选） */
-const employeeOptions = ref<Array<{ id: string; code: string; name: string }>>([])
 const saving = ref(false)
 const nextNo = ref<number | null>(null)
 
@@ -282,10 +258,7 @@ function newRow(): EntryRow {
   return {
     summary: '',
     accountId: '',
-    partnerId: '',
-    departmentId: '',
-    projectId: '',
-    employeeId: '',
+    aux: {},
     debit: 0,
     credit: 0,
   }
@@ -320,14 +293,80 @@ function taggable(entry: EntryRow): boolean {
   return acc?.category === 'profit' || acc?.category === 'cost'
 }
 
+/** 兼容旧行为：费用/成本类科目下部门、员工可「可选」挂载 */
+const OPTIONAL_TAGGABLE_CODES = ['department', 'employee']
+
+function auxRequired(entry: EntryRow, code: string): boolean {
+  return auxOf(entry).includes(code)
+}
+
+const KNOWN_AUX_NAMES: Record<string, string> = {
+  partner: '往来单位',
+  department: '部门',
+  project: '项目',
+  employee: '员工',
+}
+
+interface AuxColumn {
+  code: string
+  name: string
+  /** 非空即不可用，内容为禁用提示（如「该维度未启用」） */
+  disabled: string
+}
+
+/**
+ * 分录表辅助核算列：已启用维度 + 科目声明/行内历史值出现的维度。
+ * 科目声明了但当前未启用（未注册/已停用/对应插件未启用）的维度必须保留一列并显示
+ * 「该维度未启用」禁用项，不能静默隐藏后又在校验时报「请指定XX」。
+ */
+const auxColumns = computed<AuxColumn[]>(() => {
+  const codes: string[] = []
+  const push = (code: string) => {
+    if (code && !codes.includes(code)) codes.push(code)
+  }
+  for (const d of basicStore.auxDimensions) push(d.code)
+  for (const acc of accountOptions.value) {
+    for (const code of acc?.auxiliaryTypes ?? []) push(String(code))
+  }
+  for (const entry of entries.value) {
+    for (const code of Object.keys(entry.aux ?? {})) push(code)
+  }
+  return codes.map((code) => ({
+    code,
+    name: basicStore.auxDimensions.find((d) => d.code === code)?.name ?? KNOWN_AUX_NAMES[code] ?? code,
+    disabled: basicStore.dimensionDisabled(code),
+  }))
+})
+
+function showAuxCell(entry: EntryRow, code: string): boolean {
+  return (
+    auxRequired(entry, code) ||
+    !!entry.aux[code] ||
+    isEditableAux.value ||
+    (OPTIONAL_TAGGABLE_CODES.includes(code) && taggable(entry))
+  )
+}
+
+function auxColWidth(code: string): string {
+  if (code === 'partner') return '150px'
+  if (code === 'department' || code === 'project') return '120px'
+  if (code === 'employee') return '130px'
+  return '140px'
+}
+
+function auxOptions(code: string): Array<{ id: string; code?: string; name: string }> {
+  return basicStore.auxOptions[code] ?? []
+}
+
+function auxLabel(code: string): string {
+  return basicStore.auxDimensions.find((d) => d.code === code)?.name ?? KNOWN_AUX_NAMES[code] ?? code
+}
+
 function onAccountChange(entry: EntryRow) {
   // 编辑态：保留已挂的辅助核算，避免改科目时把历史辅助核算清掉后无法找回。
   // 新建态：维持原行为，切换科目即清空，防止跨科目误带辅助核算。
   if (!isEditableAux.value) {
-    entry.partnerId = ''
-    entry.departmentId = ''
-    entry.projectId = ''
-    entry.employeeId = ''
+    entry.aux = {}
   }
   fillSummary(entries.value.indexOf(entry))
 }
@@ -400,24 +439,10 @@ function validate(): boolean {
       return false
     }
     for (const t of auxOf(e)) {
-      const value =
-        t === 'partner'
-          ? e.partnerId
-          : t === 'department'
-            ? e.departmentId
-            : t === 'employee'
-              ? e.employeeId
-              : e.projectId
-      if (!value) {
-        const label =
-          t === 'partner'
-            ? '往来单位'
-            : t === 'department'
-              ? '部门'
-              : t === 'employee'
-                ? '员工'
-                : '项目'
-        ElMessage.error(`第 ${i + 1} 行：请指定${label}`)
+      // 未启用/数据暂不可用的维度已禁用，不因空白值阻断保存
+      if (basicStore.dimensionDisabled(t)) continue
+      if (!e.aux[t]) {
+        ElMessage.error(`第 ${i + 1} 行：请指定${auxLabel(t)}`)
         return false
       }
     }
@@ -442,6 +467,13 @@ async function loadNextNo() {
   }
 }
 
+/**
+ * 保存凭证。
+ *
+ * 制单与审核是两次独立请求：保存只产出草稿，审核必须走 POST /vouchers/:id/approve，
+ * 由后端按 voucher:approve 权限与「制单人不得自审」规则判定。
+ * 这样「保存并审核」无法绕开审核岗，内控上制单权与审核权真正分离。
+ */
 async function save(approveNow: boolean) {
   if (!validate()) return
 
@@ -452,25 +484,50 @@ async function save(approveNow: boolean) {
       voucherDate: form.voucherDate,
       attachments: form.attachments,
       remark: form.remark || undefined,
-      approveNow,
       entries: entries.value
         .filter((e) => (e.debit || 0) !== 0 || (e.credit || 0) !== 0)
-        .map((e) => ({
-          summary: e.summary || '',
-          accountId: e.accountId,
-          partnerId: e.partnerId || undefined,
-          departmentId: e.departmentId || undefined,
-          projectId: e.projectId || undefined,
-          employeeId: e.employeeId || undefined,
-          debit: e.debit || 0,
-          credit: e.credit || 0,
-        })),
+        .map((e) => {
+          const aux: Record<string, string> = {}
+          for (const [code, value] of Object.entries(e.aux ?? {})) {
+            if (value) aux[code] = value
+          }
+          return {
+            summary: e.summary || '',
+            accountId: e.accountId,
+            // 通用 aux 为主，同时镜像旧四字段，兼容未升级的插件/报表读取
+            aux,
+            partnerId: e.aux?.partner || undefined,
+            departmentId: e.aux?.department || undefined,
+            projectId: e.aux?.project || undefined,
+            employeeId: e.aux?.employee || undefined,
+            debit: e.debit || 0,
+            credit: e.credit || 0,
+          }
+        }),
     }
 
+    let voucherId = editId.value
     if (editId.value) {
       await voucherApi.update(editId.value, payload)
     } else {
-      await voucherApi.create(payload)
+      const created: any = await voucherApi.create(payload)
+      voucherId = created?.id ?? ''
+    }
+
+    if (approveNow) {
+      if (!voucherId) {
+        ElMessage.warning('草稿已保存，但未取到凭证号，请到凭证列表审核')
+        router.push('/voucher/list')
+        return
+      }
+      try {
+        await voucherApi.approve(voucherId)
+      } catch {
+        // 审核被拒（如禁止自审）时草稿仍然有效，交回列表页处理
+        ElMessage.warning('草稿已保存，但审核未通过，请在凭证列表中处理')
+        router.push('/voucher/list')
+        return
+      }
     }
 
     ok(
@@ -484,6 +541,27 @@ async function save(approveNow: boolean) {
   }
 }
 
+/** 从凭证/复制草稿行还原通用 aux：优先新接口 aux 映射，缺省回退旧四字段 */
+function auxFromEntry(e: any): Record<string, string> {
+  const aux: Record<string, string> = {}
+  const legacy: Record<string, string | undefined> = {
+    partner: e.partnerId,
+    department: e.departmentId,
+    project: e.projectId,
+    employee: e.employeeId,
+  }
+  for (const [code, value] of Object.entries(legacy)) {
+    if (value) aux[code] = value
+  }
+  if (e.aux && typeof e.aux === 'object') {
+    for (const [code, value] of Object.entries(e.aux)) {
+      if (typeof value === 'string' && value) aux[code] = value
+      else if (value && typeof (value as any).valueId === 'string') aux[code] = (value as any).valueId
+    }
+  }
+  return aux
+}
+
 async function loadVoucherDetail(id: string) {
   const detail = await voucherApi.detail(id)
   // 编辑时凭证号是既成事实，不能显示「下一个可用号」（那是新建凭证的语义）
@@ -495,10 +573,7 @@ async function loadVoucherDetail(id: string) {
   entries.value = (detail.entries ?? []).map((e: any) => ({
     summary: e.summary ?? '',
     accountId: e.accountId,
-    partnerId: e.partnerId ?? '',
-    departmentId: e.departmentId ?? '',
-    projectId: e.projectId ?? '',
-    employeeId: e.employeeId ?? '',
+    aux: auxFromEntry(e),
     debit: Number(e.debit ?? 0),
     credit: Number(e.credit ?? 0),
   }))
@@ -517,10 +592,7 @@ async function loadCopyPayload(id: string) {
   entries.value = (payload.entries ?? []).map((e: any) => ({
     summary: e.summary ?? '',
     accountId: e.accountId,
-    partnerId: e.partnerId ?? '',
-    departmentId: e.departmentId ?? '',
-    projectId: e.projectId ?? '',
-    employeeId: e.employeeId ?? '',
+    aux: auxFromEntry(e),
     debit: Number(e.debit ?? 0),
     credit: Number(e.credit ?? 0),
   }))
@@ -530,18 +602,46 @@ async function loadCopyPayload(id: string) {
   ElMessage.info('已按原凭证预填，确认无误后保存为新凭证')
 }
 
-onMounted(async () => {
-  accountOptions.value = await accountApi.options()
-  employeeOptions.value = await voucherApi.employeeOptions().catch(() => [])
-  await basicStore.loadAll()
-  if (editId.value) {
-    await loadVoucherDetail(editId.value)
-  } else if (copyFrom.value) {
-    await loadCopyPayload(copyFrom.value)
-    await loadNextNo()
-  } else {
-    await loadNextNo()
+async function loadAccountsForForm() {
+  try {
+    accountOptions.value = await accountApi.options()
+  } catch {
+    accountOptions.value = []
   }
+  // 科目接口失败时回退到 store 中已有缓存（如重试前上一次成功结果）
+  if (!accountOptions.value.length && basicStore.accounts.length) {
+    accountOptions.value = basicStore.accounts
+  }
+}
+
+async function initPage() {
+  await loadAccountsForForm()
+  await basicStore.loadAll()
+  if (!accountOptions.value.length && basicStore.accounts.length) {
+    accountOptions.value = basicStore.accounts
+  }
+  try {
+    if (editId.value) {
+      await loadVoucherDetail(editId.value)
+    } else if (copyFrom.value) {
+      await loadCopyPayload(copyFrom.value)
+      await loadNextNo()
+    } else {
+      await loadNextNo()
+    }
+  } catch {
+    /* 详情加载失败已由 http 拦截器提示，页面保留可编辑分录，不白屏 */
+  }
+}
+
+async function retryBasic() {
+  await basicStore.loadAll()
+  await loadAccountsForForm()
+  await loadNextNo()
+}
+
+onMounted(() => {
+  initPage()
 })
 </script>
 
@@ -617,5 +717,28 @@ onMounted(async () => {
 
 .copy-tip {
   margin-bottom: 12px;
+}
+
+.basic-tip {
+  margin-bottom: 12px;
+}
+
+.aux-disabled-tag {
+  color: #9ca3af;
+  font-weight: 400;
+}
+
+.aux-disabled-cell {
+  display: block;
+  padding: 6px 4px;
+  border: 1px dashed var(--app-border);
+  border-radius: 6px;
+  background: #f9fafb;
+  color: #9ca3af;
+  font-size: 12px;
+  line-height: 20px;
+  text-align: center;
+  white-space: nowrap;
+  cursor: not-allowed;
 }
 </style>

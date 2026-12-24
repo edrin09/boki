@@ -1,4 +1,4 @@
-import { Column, Entity, Index } from 'typeorm'
+import { Column, DeleteDateColumn, Entity, Index } from 'typeorm'
 import { BaseEntity } from './base.entity'
 import { ReceiptStatus, ReceiptType } from '../common/enums'
 import { decimalTransformer } from '../common/transformers/decimal.transformer'
@@ -153,8 +153,40 @@ export class Receipt extends BaseEntity {
   @Column({ name: 'confirmed_at', type: 'datetime', nullable: true })
   confirmedAt: Date | null
 
+  // RC-01：提交复核（submitted*）与复核入账（audited*）分离，状态值保持 parsed/drafted/confirmed/rejected 不变
+  @Column({ name: 'submitted_by', type: 'varchar', length: 64, nullable: true, comment: '提交复核人ID' })
+  submittedBy: string | null
+
+  @Column({ name: 'submitted_by_name', type: 'varchar', length: 50, nullable: true, comment: '提交复核人姓名' })
+  submittedByName: string | null
+
+  @Column({ name: 'submitted_at', type: 'datetime', nullable: true, comment: '提交复核时间' })
+  submittedAt: Date | null
+
+  @Column({ name: 'audited_by', type: 'varchar', length: 64, nullable: true, comment: '复核入账人ID' })
+  auditedBy: string | null
+
+  @Column({ name: 'audited_by_name', type: 'varchar', length: 50, nullable: true, comment: '复核入账人姓名' })
+  auditedByName: string | null
+
+  @Column({ name: 'audited_at', type: 'datetime', nullable: true, comment: '复核入账时间' })
+  auditedAt: Date | null
+
   @Column({ name: 'rejected_at', type: 'datetime', nullable: true })
   rejectedAt: Date | null
+
+  // RC-02：软删除（垃圾箱）与保管期限（到期不自动物理清理，留后续运维作业）
+  @DeleteDateColumn({ name: 'deleted_at', type: 'datetime', nullable: true, comment: '软删除时间（移入回收站）' })
+  deletedAt: Date | null
+
+  @Column({ name: 'deleted_by', type: 'varchar', length: 64, nullable: true, comment: '删除操作人ID' })
+  deletedBy: string | null
+
+  @Column({ name: 'deleted_by_name', type: 'varchar', length: 50, nullable: true, comment: '删除操作人姓名' })
+  deletedByName: string | null
+
+  @Column({ name: 'retention_until', type: 'datetime', nullable: true, comment: '保管期限截止（开票/创建年度 + 30 年 12-31）' })
+  retentionUntil: Date | null
 
   @Column({ length: 200, nullable: true })
   remark: string | null
@@ -166,4 +198,32 @@ export class Receipt extends BaseEntity {
     comment: '人工修正的进销项方向：input 进项 / output 销项（归类时优先于税号比对）',
   })
   directionOverride: 'input' | 'output' | null
+
+  /** RC-10：首次识别时 structured 的不可变快照（人工修正不改变它） */
+  @Column({ name: 'original_structured', type: 'text', nullable: true, comment: '首次识别的 structured 原样快照（不可变）' })
+  originalStructured: string | null
+
+  /** RC-10：人工修正留痕（JSON 数组：{field,oldValue,newValue,operatorId,operatorName,correctedAt}） */
+  @Column({ name: 'correction_log', type: 'text', nullable: true, comment: '人工修正留痕 JSON 数组' })
+  correctionLog: string | null
+
+  /** RC-05：红字发票对应的原蓝票票据ID（红票→蓝票） */
+  @Column({ name: 'reversal_of_receipt_id', type: 'varchar', length: 64, nullable: true, comment: '红票对应的原蓝票票据ID' })
+  reversalOfReceiptId: string | null
+
+  /** RC-05：本蓝票已被哪张红票冲销（蓝票→红票；仅复核入账成功后回写） */
+  @Column({ name: 'reversed_by_receipt_id', type: 'varchar', length: 64, nullable: true, comment: '冲销本蓝票的红票票据ID' })
+  reversedByReceiptId: string | null
+
+  /** RC-04：发票查验状态 verified/unverified/failed（默认 unverified） */
+  @Column({ name: 'verify_status', length: 20, default: 'unverified', comment: '发票查验状态：verified/unverified/failed' })
+  verifyStatus: string
+
+  /** RC-04：发票查验时间 */
+  @Column({ name: 'verified_at', type: 'datetime', nullable: true, comment: '发票查验时间' })
+  verifiedAt: Date | null
+
+  /** RC-04：发票查验结果 JSON（provider/message/raw） */
+  @Column({ name: 'verify_result', type: 'text', nullable: true, comment: '发票查验结果 JSON' })
+  verifyResult: string | null
 }

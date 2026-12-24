@@ -14,9 +14,27 @@
         <span class="sep">至</span>
         <PeriodPicker v-model="endPeriod" width="140px" />
         <el-checkbox v-model="includeUnapproved" @change="load">含未审核</el-checkbox>
+        <el-select
+          v-for="d in basicStore.auxDimensions"
+          :key="d.code"
+          v-model="auxFilters[d.code]"
+          clearable
+          filterable
+          :placeholder="d.name"
+          style="width: 140px"
+          @change="load"
+        >
+          <el-option
+            v-for="item in basicStore.auxOptions[d.code] ?? []"
+            :key="item.id"
+            :label="item.code ? `${item.code} ${item.name}` : item.name"
+            :value="item.id"
+          />
+        </el-select>
         <el-button type="primary" @click="load"><el-icon><Search /></el-icon>查询</el-button>
         <div class="page-toolbar__spacer" />
         <el-button @click="onExport"><el-icon><Download /></el-icon>导出</el-button>
+        <el-button :loading="printing" @click="onPrint"><el-icon><Printer /></el-icon>打印 PDF</el-button>
       </div>
 
       <div v-if="summary" class="summary">
@@ -54,6 +72,9 @@
           <template #default="{ row }">{{ row.word }} {{ String(row.voucherNo).padStart(4, '0') }}</template>
         </el-table-column>
         <el-table-column prop="summary" label="摘要" min-width="200" />
+        <el-table-column v-for="d in basicStore.auxDimensions" :key="d.code" :label="d.name" width="130">
+          <template #default="{ row }">{{ auxNameOf(row, d.code) }}</template>
+        </el-table-column>
         <el-table-column label="借方金额" width="150" align="right">
           <template #default="{ row }">
             <span class="amount amount--debit">{{ row.debit ? formatAmount(row.debit) : '' }}</span>
@@ -82,23 +103,40 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Search, Download } from '@element-plus/icons-vue'
+import { Search, Download, Printer } from '@element-plus/icons-vue'
 import { accountApi, booksApi } from '@/api'
 import { currentPeriod, formatAmount, periodLabel } from '@/utils/format'
 import { exportExcel } from '@/utils/export'
 import PeriodPicker from '@/components/common/PeriodPicker.vue'
+import { useBasicStore } from '@/stores/basic'
 
+const basicStore = useBasicStore()
 const accountId = ref('')
 const startPeriod = ref<number>(currentPeriod())
 const endPeriod = ref<number>(currentPeriod())
 const includeUnapproved = ref(false)
+/** 通用维度筛选：code -> valueId */
+const auxFilters = reactive<Record<string, string>>({})
 const loading = ref(false)
+const printing = ref(false)
 
 const accountOptions = ref<any[]>([])
 const rows = ref<any[]>([])
 const summary = ref<any>(null)
+
+function auxNameOf(row: any, code: string): string {
+  return row.auxNames?.[code] || '-'
+}
+
+function buildAuxParam(): string | undefined {
+  const aux = Object.entries(auxFilters)
+    .filter(([, value]) => !!value)
+    .map(([code, value]) => `${code}:${value}`)
+    .join(',')
+  return aux || undefined
+}
 
 async function load() {
   if (!accountId.value) {
@@ -112,7 +150,8 @@ async function load() {
       startPeriod: startPeriod.value,
       endPeriod: endPeriod.value,
       includeUnapproved: includeUnapproved.value ? true : undefined,
-    })
+      aux: buildAuxParam(),
+    } as any)
     rows.value = summary.value?.rows ?? []
   } finally {
     loading.value = false
@@ -120,6 +159,25 @@ async function load() {
 }
 
 watch([startPeriod, endPeriod], load)
+
+async function onPrint() {
+  if (!accountId.value) {
+    ElMessage.warning('请先选择会计科目')
+    return
+  }
+  printing.value = true
+  try {
+    await booksApi.printPdf({
+      kind: 'ledger',
+      accountId: accountId.value,
+      startPeriod: startPeriod.value,
+      endPeriod: endPeriod.value,
+      includeUnapproved: includeUnapproved.value ? true : undefined,
+    }, `总账_${summary.value?.account?.code ?? ''}_${endPeriod.value}.pdf`)
+  } finally {
+    printing.value = false
+  }
+}
 
 function onExport() {
   if (!summary.value) {
@@ -135,6 +193,12 @@ function onExport() {
       { title: '日期', prop: 'voucherDate', width: 12 },
       { title: '凭证号', prop: 'voucherNo', width: 12, format: (r) => `${r.word}${String(r.voucherNo).padStart(4, '0')}` },
       { title: '摘要', prop: 'summary', width: 30 },
+      ...basicStore.auxDimensions.map((d) => ({
+        title: d.name,
+        prop: `aux_${d.code}`,
+        width: 14,
+        format: (r: any) => auxNameOf(r, d.code),
+      })),
       { title: '借方金额', prop: 'debit', width: 16, amount: true },
       { title: '贷方金额', prop: 'credit', width: 16, amount: true },
       { title: '方向', prop: 'direction', width: 8, format: (r) => (r.direction === 'debit' ? '借' : '贷') },
@@ -146,12 +210,15 @@ function onExport() {
 }
 
 onMounted(async () => {
-  accountOptions.value = await accountApi.options()
+  await Promise.all([accountApi.options(), basicStore.loadAuxDimensions()]).then(([opts]) => {
+    accountOptions.value = opts
+  })
   if (accountOptions.value.length) {
     accountId.value = accountOptions.value[0].id
     load()
   }
 })
+
 </script>
 
 <style scoped lang="scss">

@@ -13,8 +13,22 @@
         <PeriodPicker v-model="startPeriod" width="140px" />
         <span class="sep">至</span>
         <PeriodPicker v-model="endPeriod" width="140px" />
-        <el-select v-model="partnerId" clearable filterable placeholder="往来单位" style="width: 160px" @change="load">
-          <el-option v-for="p in basicStore.partners" :key="p.id" :label="p.name" :value="p.id" />
+        <el-select
+          v-for="d in basicStore.auxDimensions"
+          :key="d.code"
+          v-model="auxFilters[d.code]"
+          clearable
+          filterable
+          :placeholder="d.name"
+          style="width: 150px"
+          @change="load"
+        >
+          <el-option
+            v-for="item in basicStore.auxOptions[d.code] ?? []"
+            :key="item.id"
+            :label="item.code ? `${item.code} ${item.name}` : item.name"
+            :value="item.id"
+          />
         </el-select>
         <el-button type="primary" @click="load"><el-icon><Search /></el-icon>查询</el-button>
         <div class="page-toolbar__spacer" />
@@ -50,17 +64,13 @@
             </el-table>
           </template>
         </el-table-column>
-        <el-table-column label="往来单位" min-width="150">
-          <template #default="{ row }">{{ row.partnerName || '（无）' }}</template>
-        </el-table-column>
-        <el-table-column label="部门" width="130">
-          <template #default="{ row }">{{ row.departmentName || '-' }}</template>
-        </el-table-column>
-        <el-table-column label="项目" width="130">
-          <template #default="{ row }">{{ row.projectName || '-' }}</template>
-        </el-table-column>
-        <el-table-column label="员工" width="120">
-          <template #default="{ row }">{{ row.employeeName || '-' }}</template>
+        <el-table-column
+          v-for="d in displayDimensions"
+          :key="d.code"
+          :label="d.name"
+          :min-width="d.code === 'partner' ? 150 : 130"
+        >
+          <template #default="{ row }">{{ auxNameOf(row, d.code) }}</template>
         </el-table-column>
         <el-table-column label="期初借方" width="140" align="right">
           <template #default="{ row }">
@@ -105,7 +115,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Search, Download } from '@element-plus/icons-vue'
 import { accountApi, booksApi } from '@/api'
@@ -117,7 +127,8 @@ import PeriodPicker from '@/components/common/PeriodPicker.vue'
 const basicStore = useBasicStore()
 
 const accountId = ref('')
-const partnerId = ref('')
+/** 通用维度筛选：code -> valueId */
+const auxFilters = reactive<Record<string, string>>({})
 const startPeriod = ref<number>(currentPeriod())
 const endPeriod = ref<number>(currentPeriod())
 const loading = ref(false)
@@ -126,6 +137,29 @@ const accountOptions = ref<any[]>([])
 const groups = ref<any[]>([])
 const totals = ref<any>(null)
 
+function defName(code: string): string {
+  return basicStore.auxDimensions.find((d) => d.code === code)?.name ?? code
+}
+
+/** 列：已启用维度 + 查询结果里出现的历史维度（停用/移除后仍可读） */
+const displayDimensions = computed(() => {
+  const list = basicStore.auxDimensions.map((d) => ({ code: d.code, name: d.name }))
+  const known = new Set(list.map((d) => d.code))
+  for (const g of groups.value) {
+    for (const code of Object.keys(g.auxNames ?? {})) {
+      if (!known.has(code)) {
+        known.add(code)
+        list.push({ code, name: defName(code) })
+      }
+    }
+  }
+  return list
+})
+
+function auxNameOf(row: any, code: string): string {
+  return row.auxNames?.[code] || (code === 'partner' ? '（无）' : '-')
+}
+
 async function load() {
   if (!accountId.value) {
     ElMessage.warning('请先选择会计科目')
@@ -133,11 +167,15 @@ async function load() {
   }
   loading.value = true
   try {
+    const aux = Object.entries(auxFilters)
+      .filter(([, value]) => !!value)
+      .map(([code, value]) => `${code}:${value}`)
+      .join(',')
     const res = await booksApi.subLedger({
       accountId: accountId.value,
       startPeriod: startPeriod.value,
       endPeriod: endPeriod.value,
-      partnerIds: partnerId.value || undefined,
+      aux: aux || undefined,
     })
     groups.value = res.groups ?? []
     totals.value = res.totals
@@ -153,27 +191,25 @@ function onExport() {
     ElMessage.warning('请先查询数据')
     return
   }
-  const rows = groups.value.map((g) => ({
-    partnerName: g.partnerName ?? '（无）',
-    departmentName: g.departmentName ?? '',
-    projectName: g.projectName ?? '',
-    employeeName: g.employeeName ?? '',
-    openingDebit: g.openingDebit,
-    openingCredit: g.openingCredit,
-    periodDebit: g.periodDebit,
-    periodCredit: g.periodCredit,
-    closing: g.closingDebit || g.closingCredit,
-  }))
+  const dims = displayDimensions.value
+  const rows = groups.value.map((g) => {
+    const row: Record<string, any> = {
+      openingDebit: g.openingDebit,
+      openingCredit: g.openingCredit,
+      periodDebit: g.periodDebit,
+      periodCredit: g.periodCredit,
+      closing: g.closingDebit || g.closingCredit,
+    }
+    for (const d of dims) row[`aux_${d.code}`] = auxNameOf(g, d.code)
+    return row
+  })
   exportExcel({
     filename: `明细账_${accountId.value}_${endPeriod.value}.xlsx`,
     sheetName: '明细账',
     title: `明细账 - ${accountOptions.value.find((a) => a.id === accountId.value)?.fullName ?? ''}`,
     subtitle: `期间：${periodLabel(startPeriod.value)} 至 ${periodLabel(endPeriod.value)}`,
     columns: [
-      { title: '往来单位', prop: 'partnerName', width: 18 },
-      { title: '部门', prop: 'departmentName', width: 14 },
-      { title: '项目', prop: 'projectName', width: 14 },
-      { title: '员工', prop: 'employeeName', width: 14 },
+      ...dims.map((d) => ({ title: d.name, prop: `aux_${d.code}`, width: d.code === 'partner' ? 18 : 14 })),
       { title: '期初借方', prop: 'openingDebit', width: 15, amount: true },
       { title: '期初贷方', prop: 'openingCredit', width: 15, amount: true },
       { title: '本期借方', prop: 'periodDebit', width: 15, amount: true },
@@ -187,7 +223,7 @@ function onExport() {
 
 onMounted(async () => {
   accountOptions.value = await accountApi.options()
-  basicStore.loadPartners()
+  await basicStore.loadAuxDimensions()
   if (accountOptions.value.length) {
     accountId.value = accountOptions.value[0].id
     load()

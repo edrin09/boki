@@ -25,6 +25,14 @@ export class ClosingExecuteDto {
   @IsOptional()
   @IsString()
   remark?: string
+
+  /**
+   * 预览指纹（CL-09）：preview 返回的 fingerprint 原样回传。
+   * 传了就必须与当前数据重算的指纹一致，否则拒绝执行；不传则跳过校验（兼容旧调用）。
+   */
+  @IsOptional()
+  @IsString()
+  fingerprint?: string
 }
 
 /**

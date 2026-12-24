@@ -10,17 +10,18 @@ import {
   Post,
   Put,
   Query,
+  Req,
   Res,
   UploadedFile,
   UseInterceptors,
 } from '@nestjs/common'
-import type { Response } from 'express'
+import type { Request, Response } from 'express'
 import { FileInterceptor } from '@nestjs/platform-express'
 import { memoryStorage } from 'multer'
 import { SystemService } from './system.service'
 import { CleanLogsDto, RestoreBackupDto } from './dto/system.dto'
 import { PaginationQueryDto } from '../../common/dto/pagination.dto'
-import { RequirePermissions } from '../../common/decorators/permissions.decorator'
+import { RequireAllPermissions, RequirePermissions } from '../../common/decorators/permissions.decorator'
 import { RequireRoles } from '../../common/decorators/roles.decorator'
 import { Operation } from '../../common/decorators/operation.decorator'
 import { SkipWrap } from '../../common/decorators/skip-wrap.decorator'
@@ -32,6 +33,7 @@ export class SystemController {
   // ==================== 工作台 / 信息 ====================
 
   @Get('company')
+  @RequirePermissions('system:company:view')
   @Operation('查询公司信息')
   companyInfo() {
     return this.systemService.getCompanyInfo()
@@ -48,11 +50,13 @@ export class SystemController {
     taxDeclareCycle?: string
     autoPostEnabled?: number
     autoPostThreshold?: number
+    allowSelfApproval?: number
   }) {
     return this.systemService.saveCompanyInfo(dto)
   }
 
   @Get('dashboard')
+  @RequirePermissions('system:dashboard:view')
   @Operation('查询工作台统计')
   dashboard() {
     return this.systemService.getDashboard()
@@ -75,16 +79,41 @@ export class SystemController {
     @Query('module') module?: string,
     @Query('username') username?: string,
     @Query('success') success?: string,
+    @Query('recordId') recordId?: string,
+    @Query('entityType') entityType?: string,
   ) {
-    return this.systemService.findLogs({ ...query, module, username, success })
+    return this.systemService.findLogs({ ...query, module, username, success, recordId, entityType })
+  }
+
+  @Get('logs/verify')
+  @RequirePermissions('system:log')
+  @Operation('校验操作日志哈希链')
+  verifyLogs() {
+    return this.systemService.verifyLogChain()
+  }
+
+  @Get('login-logs')
+  @RequirePermissions('system:log')
+  @Operation('查询登录日志')
+  findLoginLogs(
+    @Query() query: PaginationQueryDto,
+    @Query('username') username?: string,
+    @Query('success') success?: string,
+    @Query('event') event?: string,
+  ) {
+    return this.systemService.findLoginLogs({ ...query, username, success, event })
   }
 
   @Post('logs/clean')
   @HttpCode(HttpStatus.OK)
   @RequireRoles('admin')
   @Operation('清理历史日志')
-  cleanLogs(@Body() dto: CleanLogsDto) {
-    return this.systemService.cleanLogs(dto.keepDays ?? 30)
+  cleanLogs(@Body() dto: CleanLogsDto, @Req() req: Request) {
+    const user = (req as any).user
+    return this.systemService.cleanLogs(dto.keepDays ?? 30, {
+      id: user?.sub ?? user?.userId ?? null,
+      username: user?.username ?? null,
+    })
   }
 
   // ==================== 备份与恢复 ====================
@@ -128,7 +157,7 @@ export class SystemController {
 
   @Post('backups/restore')
   @HttpCode(HttpStatus.OK)
-  @RequirePermissions('system:backup:restore')
+  @RequireAllPermissions('system:backup:restore', 'system:backup')
   @Operation('从备份恢复数据库')
   restore(@Body() dto: RestoreBackupDto) {
     return this.systemService.restoreBackup(dto.filename)
@@ -140,7 +169,7 @@ export class SystemController {
    */
   @Post('backups/restore-plain')
   @HttpCode(HttpStatus.OK)
-  @RequirePermissions('system:backup:restore')
+  @RequireAllPermissions('system:backup:restore', 'system:backup')
   @Operation('上传明文数据库并加密恢复')
   @UseInterceptors(
     FileInterceptor('file', {

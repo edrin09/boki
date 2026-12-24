@@ -11,12 +11,16 @@ import {
   Post,
   Put,
   Query,
+  Req,
 } from '@nestjs/common'
 import { InitialBalanceService } from './initial-balance.service'
 import {
   BatchSaveInitialBalanceDto,
   SaveInitialBalanceDto,
+  UnlockInitialBalanceDto,
 } from './dto/initial-balance.dto'
+import { getCurrentUser } from '../../common/utils/request.util'
+import type { Request } from 'express'
 import { RequirePermissions } from '../../common/decorators/permissions.decorator'
 import { Operation } from '../../common/decorators/operation.decorator'
 
@@ -63,6 +67,25 @@ export class InitialBalanceController {
   update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: SaveInitialBalanceDto) {
     void id
     return this.initialBalanceService.save(dto)
+  }
+
+  /**
+   * 解锁期初余额（IB-02）。
+   *
+   * 首次结账后该年度期初自动锁定，此接口是唯一的解锁入口：
+   * 权限码 initial-balance:unlock 只发给管理员角色，且必须填原因写审计。
+   */
+  @Post('unlock')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions('initial-balance:unlock')
+  @Operation('解锁期初余额')
+  unlock(@Body() dto: UnlockInitialBalanceDto, @Req() req: Request) {
+    const user = getCurrentUser(req)
+    return this.initialBalanceService.unlockYear(
+      dto.fiscalYear,
+      { id: user.sub, nickname: user.nickname },
+      dto.reason,
+    )
   }
 
   @Delete(':id')

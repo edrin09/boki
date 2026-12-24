@@ -13,6 +13,13 @@ export const constantRoutes: RouteRecordRaw[] = [
     meta: { title: '登录', public: true },
   },
   {
+    // IC-07：首次登录/弱密码强制修改密码（独立页面，不改密不可进入业务页面）
+    path: '/change-password',
+    name: 'ChangePassword',
+    component: () => import('@/views/change-password/index.vue'),
+    meta: { title: '修改密码' },
+  },
+  {
     path: '/setup-company',
     name: 'SetupCompany',
     component: () => import('@/views/setup-company/index.vue'),
@@ -64,6 +71,47 @@ export const businessRoutes: RouteRecordRaw[] = [
     ],
   },
 
+  // ============ 财务报表（内核法定报表，report-pack 插件贡献的页面优先） ============
+  {
+    path: '/reports',
+    component: AppLayout,
+    redirect: '/reports/balance-sheet',
+    meta: { title: '财务报表', permission: 'reports' },
+    children: [
+      { path: '', redirect: '/reports/balance-sheet' },
+      {
+        path: 'balance-sheet',
+        name: 'KernelReportBalanceSheet',
+        component: () => import('@/views/reports/index.vue'),
+        meta: { title: '资产负债表', permission: 'reports:balance-sheet' },
+      },
+      {
+        path: 'profit-loss',
+        name: 'KernelReportProfitLoss',
+        component: () => import('@/views/reports/index.vue'),
+        meta: { title: '利润表', permission: 'reports:profit-loss' },
+      },
+      {
+        path: 'cash-flow',
+        name: 'KernelReportCashFlow',
+        component: () => import('@/views/reports/index.vue'),
+        meta: { title: '现金流量表', permission: 'reports:cash-flow' },
+      },
+      {
+        path: 'monthly-check',
+        name: 'KernelReportMonthlyCheck',
+        component: () => import('@/views/reports/index.vue'),
+        meta: { title: '月度结账检查', permission: 'reports:monthly-close' },
+      },
+      {
+        path: 'archive',
+        name: 'KernelReportArchive',
+        component: () => import('@/views/reports/index.vue'),
+        meta: { title: '年度归档', permission: 'reports:balance-sheet' },
+      },
+    ],
+  },
+
   // ============ 账簿查询 ============
   {
     path: '/books',
@@ -97,10 +145,40 @@ export const businessRoutes: RouteRecordRaw[] = [
         meta: { title: '试算平衡表', permission: 'books:trial-balance' },
       },
       {
+        path: 'account-summary',
+        name: 'BooksAccountSummary',
+        component: () => import('@/views/books/account-summary/index.vue'),
+        meta: { title: '科目汇总表', permission: 'books:trial-balance' },
+      },
+      {
+        path: 'voucher-summary',
+        name: 'BooksVoucherSummary',
+        component: () => import('@/views/books/voucher-summary/index.vue'),
+        meta: { title: '凭证汇总表', permission: 'books:trial-balance' },
+      },
+      {
+        path: 'aux-balance',
+        name: 'BooksAuxBalance',
+        component: () => import('@/views/books/aux-balance/index.vue'),
+        meta: { title: '辅助核算余额表', permission: 'books:balance' },
+      },
+      {
+        path: 'year-begin-compare',
+        name: 'BooksYearBeginCompare',
+        component: () => import('@/views/books/year-begin-compare/index.vue'),
+        meta: { title: '年初数比对', permission: 'books:balance' },
+      },
+      {
         path: 'closing',
         name: 'BooksClosing',
         component: () => import('@/views/books/closing/index.vue'),
         meta: { title: '期末结转', permission: 'books:closing' },
+      },
+      {
+        path: 'tax',
+        name: 'BooksTax',
+        component: () => import('@/views/books/tax/index.vue'),
+        meta: { title: '税务管理', permission: 'books:closing' },
       },
     ],
   },

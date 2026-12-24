@@ -27,23 +27,44 @@ function filterRoutes(routes: RouteRecordRaw[], permissions: string[]): RouteRec
     const meta = route.meta as { permission?: string; title?: string } | undefined
     const required = meta?.permission
 
-    if (required && !permissions.includes(required)) continue
-
     const cloned: RouteRecordRaw = { ...route }
     if (route.children?.length) {
+      // 先过滤子路由：只要还有可见子项就保留父级分组，
+      // 父级 permission 只作为无子项（叶子）路由的门槛，不再整组丢弃；
+      // 仅 redirect 的空路径子项不算可见子页，避免无任何页面权限时残留空分组
       const children = filterRoutes(route.children, permissions)
-      // 所有子路由都被过滤掉时，父级菜单不展示
-      if (children.length === 0) continue
+      const hasVisibleChild = children.some(
+        (child) => child.path !== '' || child.component || child.components || child.name,
+      )
+      if (!hasVisibleChild) continue
       cloned.children = children
+      result.push(cloned)
+      continue
     }
+
+    if (required && !permissions.includes(required)) continue
     result.push(cloned)
   }
   return result
 }
 
-/** 内核 + 插件路由 */
+/** 内核 + 插件路由：/reports 顶层合并，插件同名子路由优先（响应式页面），内核补充归档/月结检查等入口 */
 function allBusinessRoutes(): RouteRecordRaw[] {
-  return [...businessRoutes, ...getPluginRoutes()]
+  const pluginRoutes = getPluginRoutes()
+  const pluginReports = pluginRoutes.find((r) => r.path === '/reports')
+  if (!pluginReports) return [...businessRoutes, ...pluginRoutes]
+  const merged = businessRoutes.map((route) => {
+    if (route.path !== '/reports') return route
+    const kernelChildren = (route.children ?? []).filter((c) => c.path && c.path !== '')
+    const pluginChildren = pluginReports.children ?? []
+    const pluginPaths = new Set(pluginChildren.map((c) => c.path))
+    return {
+      ...route,
+      redirect: pluginReports.redirect ?? route.redirect,
+      children: [...(route.children ?? []).filter((c) => c.path === ''), ...pluginChildren, ...kernelChildren.filter((c) => !pluginPaths.has(c.path))],
+    }
+  })
+  return [...merged, ...pluginRoutes.filter((r) => r.path !== '/reports')]
 }
 
 /** 挂载业务路由（登录后调用一次） */
@@ -69,7 +90,8 @@ export function firstAccessiblePath(permissions: string[]): string {
   // 工作台由插件贡献，登录后优先回到工作台（插件未安装时自然跳过）
   if (routes.some((route) => route.path === '/dashboard')) return '/dashboard'
   for (const route of routes) {
-    const child = route.children?.find((c) => !c.path.startsWith('/'))
+    // 跳过空路径子项（redirect 兜底），取第一个真实可访问子页
+    const child = route.children?.find((c) => c.path && !c.path.startsWith('/'))
     if (child?.path) return `${route.path}/${child.path}`.replace(/\/+/g, '/')
     if (route.path.startsWith('/')) return route.path
   }
@@ -93,6 +115,10 @@ router.beforeEach(async (to, _from, next) => {
         }
       }
       if (userStore.isLoggedIn) {
+        // IC-07：必须改密的账号不可进入业务页面
+        if (userStore.profile?.mustChangePassword) {
+          return next('/change-password')
+        }
         await ensurePluginsLoaded()
         mountBusinessRoutes()
         return next(userStore.profile?.permissions ? firstAccessiblePath(userStore.profile.permissions) : '/403')
@@ -114,6 +140,17 @@ router.beforeEach(async (to, _from, next) => {
       userStore.reset()
       return next({ path: '/login' })
     }
+  }
+
+  // IC-07：强制改密拦截（改密页独立于业务路由，不加载插件）
+  if (to.path === '/change-password') {
+    if (!userStore.profile?.mustChangePassword) {
+      return next({ path: '/' })
+    }
+    return next()
+  }
+  if (userStore.profile?.mustChangePassword) {
+    return next('/change-password')
   }
 
   if (!businessMounted) {

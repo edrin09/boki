@@ -117,9 +117,15 @@ async function planEntitySchema(dataSource: DataSource): Promise<SchemaPlan> {
         [tablePath],
       )) as Array<{ name: string }>
       const existing = new Set(rows.map((r) => r.name))
+      // 只在实体元数据里出现、但存量表还没加上的列对应的索引：先跳过，
+      // 由后续迁移用 addColumn 补列后在其 reconcileEntitySchema 里再创建，
+      // 避免较早的迁移 reconcile 时为不存在的列建索引导致整个升级失败。
+      const columnRows = (await runner.query(`PRAGMA table_info("${tablePath}")`)) as Array<{ name: string }>
+      const existingColumns = new Set(columnRows.map((c) => c.name))
       const missing = (table.indices as TableIndexLike[]).filter((index) => {
         const name = index.name || dataSource.namingStrategy.indexName(table, index.columnNames, index.where)
-        return !existing.has(name)
+        if (existing.has(name)) return false
+        return index.columnNames.every((col) => existingColumns.has(col))
       })
       if (missing.length) plan.indices.push({ path: tablePath, table, indices: missing })
     }

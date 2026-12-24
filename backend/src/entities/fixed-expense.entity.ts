@@ -58,8 +58,8 @@ export class FixedExpense extends BaseEntity {
   @Column({
     name: 'auto_approve',
     type: 'int',
-    default: 1,
-    comment: '生成的凭证是否自动审核 1/0',
+    default: 0,
+    comment: '生成的凭证是否自动审核 1/0（默认 0：只生成草稿，审核由审核岗独立完成）',
   })
   autoApprove: boolean | number
 

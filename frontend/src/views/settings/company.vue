@@ -41,11 +41,11 @@
 
         <el-divider content-position="left">AI 自动记账</el-divider>
         <el-alert type="info" :closable="false" show-icon class="mb12"
-          title="开启后，上传票据识别成功且置信度达标时，系统自动生成借贷平衡的凭证草稿。你只需核对后点一次「确认入账」即可入账，低于阈值的单据会留给你人工判断。" />
+          title="默认关闭：仅识别，不自动建凭证。开启后，整单置信度达标且关键字段（金额/税额/日期/价税合计）均不低于 90% 才会自动生成凭证草稿；任一关键字段低于 90% 或整单低于阈值时保留为待确认，由人工核对。" />
 
         <el-form-item label="自动生成凭证" prop="autoPostEnabled">
           <el-switch v-model="form.autoPostEnabled" :active-value="1" :inactive-value="0" />
-          <span class="form-hint">{{ form.autoPostEnabled ? '已开启：上传即生成草稿' : '已关闭：仅识别，不自动建凭证' }}</span>
+          <span class="form-hint">{{ form.autoPostEnabled === 1 ? '已开启：整单置信度达标且关键字段（金额/税额/日期/价税合计）均不低于 90% 才自动建草稿' : '已关闭（默认）：仅识别，不自动建凭证' }}</span>
         </el-form-item>
         <el-form-item v-if="form.autoPostEnabled === 1" label="置信度阈值" prop="autoPostThreshold">
           <el-slider v-model="form.autoPostThreshold" :min="0.5" :max="0.99" :step="0.01" show-input
@@ -53,6 +53,17 @@
           <div class="text-muted">
             建议 80%。调高更保守（更多单据转人工），调低更自动（错账风险更高）。
           </div>
+        </el-form-item>
+
+        <el-divider content-position="left">账套模式</el-divider>
+        <el-alert type="info" :closable="false" show-icon class="mb12"
+          title="决定「制单人能否审核自己录入的凭证」。两人及以上协作的账套建议关闭，让制单与审核由不同人完成；只有一个人的账套需开启，否则凭证无法审核入账。" />
+
+        <el-form-item label="允许制单人自审" prop="allowSelfApproval">
+          <el-switch v-model="form.allowSelfApproval" :active-value="1" :inactive-value="0" />
+          <span class="form-hint">
+            {{ form.allowSelfApproval === 1 ? '已开启：一人可同时制单与审核（单人账套）' : '已关闭：制单人不能审核自己的凭证（制单与审核分离）' }}
+          </span>
         </el-form-item>
 
         <el-form-item>
@@ -83,8 +94,10 @@ const form = reactive({
   taxpayerType: 'small_scale' as string,
   vatRate: 3 as number | null,
   taxDeclareCycle: 'month' as string,
-  autoPostEnabled: 1,
+  autoPostEnabled: 0,
   autoPostThreshold: 0.8,
+  /** 账套模式：1=允许制单人自审，0=禁止自审 */
+  allowSelfApproval: 1,
 })
 
 /** 当前记账公司名称：新建/改名后头部切换器同步显示 */
@@ -109,8 +122,9 @@ async function load() {
     form.taxpayerType = data?.taxpayerType ?? 'small_scale'
     form.vatRate = data?.vatRate ?? (form.taxpayerType === 'small_scale' ? 3 : 0)
     form.taxDeclareCycle = data?.taxDeclareCycle ?? 'month'
-    form.autoPostEnabled = data?.autoPostEnabled ?? 1
+    form.autoPostEnabled = data?.autoPostEnabled ?? 0
     form.autoPostThreshold = data?.autoPostThreshold ?? 0.8
+    form.allowSelfApproval = data?.allowSelfApproval ?? 1
   } catch {
     // 接口只读，失败不阻断页面
   }
@@ -128,6 +142,7 @@ async function onSave() {
       taxDeclareCycle: form.taxDeclareCycle,
       autoPostEnabled: form.autoPostEnabled,
       autoPostThreshold: form.autoPostThreshold,
+      allowSelfApproval: form.allowSelfApproval,
     })
     // 名称变化需同步顶部切换器显示
     await userStore.fetchProfile()
