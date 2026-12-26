@@ -97,6 +97,12 @@ export class SaveVoucherDto {
   @Min(0)
   attachments?: number
 
+  /** 关联合同ID（收款凭证关联合同后计入合同累计收款） */
+  @IsOptional()
+  @IsString()
+  @MaxLength(36)
+  contractId?: string
+
   @IsOptional()
   @IsString()
   @MaxLength(200)

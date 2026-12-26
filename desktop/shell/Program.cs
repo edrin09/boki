@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -32,6 +33,14 @@ namespace BokiShell
         [STAThread]
         private static void Main()
         {
+            // 安装程序结束页会继承管理员令牌启动 BOKI；WebView2 在提权进程里
+            // 文件选择框（附件上传 / 语音助手上传）会静默打不开，而本程序
+            // 本就不需要管理员权限，改为经资源管理器以普通令牌重新拉起。
+            if (IsElevated() && RelaunchAsNormalUser())
+            {
+                return;
+            }
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
@@ -50,7 +59,18 @@ namespace BokiShell
                 catch
                 {
                 }
-                return;
+                // 管理员实例正在退出、把控制权交给普通令牌实例时会短暂撞到互斥体，
+                // 等它释放后接管；已正常运行中的实例不会释放，等待超时后直接退出。
+                bool taken = false;
+                try
+                {
+                    taken = instanceMutex.WaitOne(3000);
+                }
+                catch (AbandonedMutexException)
+                {
+                    taken = true;
+                }
+                if (!taken) return;
             }
 
             showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
@@ -96,6 +116,37 @@ namespace BokiShell
                 NativeMethods.AllowSystemSleep();
                 if (backend != null) backend.Stop();
                 if (tray != null) tray.Dispose();
+            }
+        }
+
+        private static bool IsElevated()
+        {
+            try
+            {
+                using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+                {
+                    return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool RelaunchAsNormalUser()
+        {
+            try
+            {
+                string exe = Application.ExecutablePath;
+                ProcessStartInfo psi = new ProcessStartInfo("explorer.exe", "\"" + exe + "\"");
+                psi.UseShellExecute = false;
+                Process.Start(psi);
+                return true;
+            }
+            catch
+            {
+                return false;
             }
         }
 

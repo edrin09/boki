@@ -51,7 +51,7 @@ export class Voucher extends BaseEntity {
   })
   creditTotal: number
 
-  @Column({ length: 10, default: 'draft', comment: '状态：draft/approved/posted/cancelled' })
+  @Column({ length: 10, default: 'draft', comment: '状态：draft草稿/posted已入账/cancelled已作废（approved为兼容中间态）' })
   status: VoucherStatus | string
 
   @Column({ type: 'int', default: 0, comment: '附单据数' })
@@ -78,6 +78,10 @@ export class Voucher extends BaseEntity {
   /** VO-16：来源单据ID 非空，手工/红冲凭证固定 'MANUAL'，系统单据写真实主单据 ID */
   @Column({ name: 'source_id', type: 'varchar', default: 'MANUAL', comment: '来源单据ID（手工为 MANUAL）' })
   sourceId: string
+
+  @Index('idx_voucher_contract')
+  @Column({ name: 'contract_id', type: 'varchar', length: 36, nullable: true, comment: '关联合同ID（收款入账合同累计收款归集）' })
+  contractId: string | null
 
   @Column({ name: 'created_by', type: 'varchar', nullable: true, comment: '制单人ID' })
   createdBy: string | null

@@ -24,8 +24,8 @@ import { assertDraftOnly } from './landing'
  */
 @Injectable()
 export class DocSubmitAction implements ActionAdapter {
-  /** 参数并集上限：参数表越长模型越容易误填（方案 §9） */
-  private static readonly MAX_FIELDS = 12
+  /** 参数并集上限：参数表越长模型越容易误填；上限覆盖通用字段 + 各单据自定义字段 */
+  private static readonly MAX_FIELDS = 30
 
   constructor(private readonly docTypes: AiDocTypeResolver) {}
 
@@ -35,6 +35,17 @@ export class DocSubmitAction implements ActionAdapter {
    */
   get manifest(): ActionManifest {
     const types = this.docTypes.list()
+    // 结算方式枚举取各单据类型的并集（如报销单支持 advance 挂账冲借款，写死 cash/bank 会把 advance 丢掉）
+    const payMethods: string[] = []
+    const payDescParts: string[] = []
+    for (const def of types) {
+      const spec = def.fields?.payMethod
+      for (const value of spec?.enum ?? []) {
+        if (!payMethods.includes(value)) payMethods.push(value)
+      }
+      if (spec?.description && !payDescParts.includes(spec.description)) payDescParts.push(spec.description)
+    }
+    if (!payMethods.length) payMethods.push('cash', 'bank')
     const params: Record<string, ParamSpec> = {
       docType: {
         type: 'enum',
@@ -55,11 +66,19 @@ export class DocSubmitAction implements ActionAdapter {
         type: 'enum',
         label: '结算方式',
         editable: true,
-        enum: ['cash', 'bank'],
-        description: 'cash 现金 / bank 银行转账',
+        enum: payMethods,
+        description:
+          payDescParts.join('；') ||
+          payMethods.map((v) => (v === 'cash' ? 'cash=现金' : v === 'bank' ? 'bank=银行转账' : `${v}=${v}`)).join(' / '),
       },
       expectedRepayDate: { type: 'date', label: '预计还款日', editable: true },
       remark: { type: 'string', label: '备注', editable: true },
+    }
+    // 追加各单据类型声明的其它自定义字段，保证 pickFields 里的字段都能被 NLU/模型填充
+    for (const def of types) {
+      for (const [key, spec] of Object.entries(def.fields ?? {})) {
+        if (!params[key]) params[key] = { editable: true, ...spec }
+      }
     }
     const keys = Object.keys(params).slice(0, DocSubmitAction.MAX_FIELDS)
     const pruned: Record<string, ParamSpec> = {}

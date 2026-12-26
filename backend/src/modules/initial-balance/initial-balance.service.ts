@@ -12,7 +12,7 @@ import { toCents, fromCents } from '../../common/utils/money.util'
 import { CompanyScopedRepository } from '../../common/company/company.repository'
 import { InjectCompanyRepo } from '../../common/company/company-repo.decorator'
 import { SystemService } from '../system/system.service'
-import { AuxValueService, CORE_AUX_FIELDS } from '../aux/aux-value.service'
+import { AuxValueService, CORE_AUX_FIELDS } from '../auxiliary/aux-value.service'
 import { requireCompanyId } from '../../common/company/company-context'
 import type {
   BatchSaveInitialBalanceDto,

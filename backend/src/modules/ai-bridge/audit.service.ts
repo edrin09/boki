@@ -62,12 +62,18 @@ export class AiAuditService {
     return this.repo.save(entity) as unknown as Promise<AiAuditRecord>
   }
 
+  /** 执行中（阶段占位）：写入进行中的结果快照（如待审核的结束意向），尚未最终提交 */
+  async pending(id: string, result: Record<string, unknown>): Promise<void> {
+    await this.repo.update({ id }, { status: 'committing', resultJson: safeStringify(result) })
+  }
+
   async committed(id: string, result: Record<string, unknown>): Promise<void> {
-    await this.repo.update({ id }, { status: 'committed', resultJson: safeStringify(result) })
+    await this.repo.update({ id }, { status: 'committed', resultJson: safeStringify(result), message: null })
   }
 
   async failed(id: string, message: string): Promise<void> {
-    await this.repo.update({ id }, { status: 'failed', message: message.slice(0, 500) })
+    // 失败即作废本轮结果快照：避免残留的结束意向等字段被后续逻辑误读
+    await this.repo.update({ id }, { status: 'failed', message: message.slice(0, 500), resultJson: null })
   }
 
   async cancelled(id: string): Promise<void> {

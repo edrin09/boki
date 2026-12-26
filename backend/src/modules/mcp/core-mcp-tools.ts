@@ -48,13 +48,14 @@ export class CoreMcpTools implements OnModuleInit {
       description:
         '按期间/状态/关键字分页查询记账凭证，返回凭证号、日期、摘要、金额、状态。只读，不会修改任何数据。',
       permission: 'voucher:list',
+      aliases: ['凭证列表', '查凭证', '凭证查询', '有哪些凭证', '本月凭证', '凭证记录'],
       inputSchema: {
         type: 'object',
         properties: {
           period: { type: 'integer', description: '会计期间 YYYYMM，如 202611' },
           startPeriod: { type: 'integer', description: '起始期间 YYYYMM（与 endPeriod 配对）' },
           endPeriod: { type: 'integer', description: '结束期间 YYYYMM' },
-          status: { type: 'string', enum: ['draft', 'approved', 'void'], description: '凭证状态' },
+          status: { type: 'string', enum: ['draft', 'posted', 'approved', 'cancelled'], description: '凭证状态（draft未审核/posted已入账/approved历史已审核/cancelled已作废）' },
           // 服务端有两个不同的过滤口径：word 是「凭证字」精确匹配，
           // keyword 才是摘要/科目模糊匹配。早先把摘要搜索接到 word 上，
           // 调用方按描述传摘要会一直查到 0 条。
@@ -101,17 +102,40 @@ export class CoreMcpTools implements OnModuleInit {
       readOnly: true,
       name: 'voucher.get',
       title: '查看凭证详情',
-      description: '按凭证 ID 查询一张凭证的完整分录（科目、借贷金额、辅助核算）。只读。',
+      description: '按凭证 ID 或凭证号（如 记-0001 / 记字0001）查询一张凭证的完整分录（科目、借贷金额、辅助核算）。只读。',
       permission: 'voucher:list',
+      aliases: ['凭证详情', '看凭证', '查看凭证', '这张凭证', '凭证分录'],
       inputSchema: {
         type: 'object',
-        properties: { id: { type: 'string', description: '凭证 ID' } },
-        required: ['id'],
+        properties: {
+          id: { type: 'string', description: '凭证 ID' },
+          voucherNo: { type: 'string', description: '凭证号，如 记-0001；与 id 二选一' },
+          period: { type: 'integer', description: '会计期间 YYYYMM（配合 voucherNo 定位）' },
+        },
+        required: [],
         additionalProperties: false,
       },
       call: async (args) => {
-        const id = str(args.id)
-        if (!id) throw new Error('缺少凭证 ID')
+        let id = str(args.id)
+        if (!id) {
+          const rawNo = str(args.voucherNo)
+          if (!rawNo) throw new Error('缺少凭证 ID 或凭证号')
+          const m = rawNo.match(/^(.{1,2}?)[-－_\s]?(\d{1,6})$/)
+          const word = m ? m[1] : ''
+          const no = m ? Number(m[2]) : NaN
+          const period = int(args.period)
+          const page = await this.vouchers.findAll({
+            page: 1,
+            pageSize: 50,
+            ...(period ? { period } : {}),
+            ...(word ? { word } : {}),
+          })
+          const hit = (page.list ?? []).find(
+            (v: any) => Number(v.voucherNo) === no && (!word || String(v.word ?? '') === word),
+          ) ?? (Number.isFinite(no) ? (page.list ?? []).find((v: any) => Number(v.voucherNo) === no) : undefined)
+          if (!hit) throw new Error(`没找到凭证：${rawNo}`)
+          id = hit.id
+        }
         const voucher = await this.vouchers.findOne(id)
         return ok(`凭证 ${voucher?.voucherNo ?? id}`, voucher)
       },
@@ -127,14 +151,15 @@ export class CoreMcpTools implements OnModuleInit {
       title: '查询会计科目',
       description: '按关键字/类别查询会计科目（编码、名称、级次、方向），用于确定科目编码。只读。',
       permission: 'books:balance',
+      aliases: ['会计科目', '科目列表', '查科目', '科目查询', '找科目', '科目编码'],
       inputSchema: {
         type: 'object',
         properties: {
           keyword: { type: 'string', description: '编码或名称关键字，如 应收账款 / 1122' },
           category: {
             type: 'string',
-            enum: ['asset', 'liability', 'equity', 'cost', 'income', 'expense'],
-            description: '科目类别',
+            enum: ['asset', 'liability', 'equity', 'cost', 'profit'],
+            description: '科目类别（asset资产/liability负债/equity权益/cost成本/profit损益）',
           },
           limit: { type: 'integer', minimum: 1, maximum: MAX_ROWS, description: '返回条数，默认 50' },
         },
@@ -179,6 +204,7 @@ export class CoreMcpTools implements OnModuleInit {
       description:
         '查询指定期间的科目余额表（期初、本期借贷发生额、期末余额）。可按科目编码过滤，不传则返回有金额的全部明细科目。只读。',
       permission: 'books:balance',
+      aliases: ['科目余额', '余额表', '查余额', '科目余额表', '银行存款余额', '账户余额'],
       inputSchema: {
         type: 'object',
         properties: {
@@ -234,6 +260,7 @@ export class CoreMcpTools implements OnModuleInit {
       title: '查询试算平衡表',
       description: '查询一级科目的试算平衡表（期初、发生额、期末的借贷合计）。只读。',
       permission: 'books:trial-balance',
+      aliases: ['试算平衡', '试算平衡表', '借贷平衡', '平衡表'],
       inputSchema: {
         type: 'object',
         properties: {
@@ -263,6 +290,7 @@ export class CoreMcpTools implements OnModuleInit {
       description:
         '查询某个科目的明细账（逐笔发生额与余额）。accountCode 与 accountId 传一个即可。只读。',
       permission: 'books:ledger',
+      aliases: ['明细账', '科目明细', '查明细账', '往来明细', '银行明细'],
       inputSchema: {
         type: 'object',
         properties: {
@@ -289,11 +317,25 @@ export class CoreMcpTools implements OnModuleInit {
     }
   }
 
+  /**
+   * 科目定位：支持编码（1122 / 1002.01）与名称关键字（银行存款 / 应收账款）。
+   * 口语入口常只给名称或简写编码，精确编码找不到时按名称/编码前缀唯一匹配。
+   */
   private async accountIdOf(code: string, _ctx: McpToolContext): Promise<string> {
     if (!code) return ''
     const account = await this.accounts.findByCode(code)
-    if (!account) throw new Error(`科目编码不存在：${code}`)
-    return account.id
+    if (account) return account.id
+    const leaves = (await this.accounts.findLeafOptions({ status: 1 })) as any[]
+    const kw = code.trim().toLowerCase()
+    const exactName = leaves.filter((a) => String(a.name ?? '').toLowerCase() === kw)
+    if (exactName.length === 1) return exactName[0].id
+    const prefix = leaves.filter((a) => String(a.code ?? '').startsWith(kw))
+    if (prefix.length === 1) return prefix[0].id
+    const contains = leaves.filter(
+      (a) => String(a.name ?? '').toLowerCase().includes(kw) || String(a.fullName ?? '').toLowerCase().includes(kw),
+    )
+    if (contains.length >= 1) return contains[0].id
+    throw new Error(`没找到科目：${code}`)
   }
 }
 

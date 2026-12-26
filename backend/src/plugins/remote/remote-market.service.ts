@@ -12,6 +12,7 @@
  */
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
@@ -24,6 +25,7 @@ import * as path from 'node:path'
 import { ensureDir, pluginsRootDir } from '../plugin.paths'
 import { markSyncRequired, readState, setEntry } from '../plugin.state'
 import { readInstalledManifest } from '../plugin.loader'
+import { findRetiredPluginInfo, listRetiredPluginMap } from '../plugin.replacement'
 import { PluginManifest } from '../plugin.types'
 import { assertSafeEntryName, readZip } from './zip-buffer'
 import type {
@@ -204,7 +206,11 @@ export class RemoteMarketService implements OnModuleInit {
   async remoteCatalog(): Promise<RemoteCatalogResponse> {
     const { index } = await this.fetchIndex()
     const state = readState()
-    const plugins = index.plugins.map((item) => this.toRow(item, state.plugins[item.id]))
+    // 已被本地已安装插件声明替代（replaces）的退役插件不在市场目录中展示（安装接口本身也有 409 拦截兜底）
+    const retiredMap = listRetiredPluginMap()
+    const plugins = index.plugins
+      .filter((item) => !retiredMap.has(item.id))
+      .map((item) => this.toRow(item, state.plugins[item.id]))
     return {
       market: index.market,
       publishedAt: index.publishedAt,
@@ -260,6 +266,14 @@ export class RemoteMarketService implements OnModuleInit {
     licenseKey?: string,
   ): Promise<{ id: string; installed: string[]; restartRequired: true }> {
     this.assertId(id)
+    const retired = findRetiredPluginInfo(id)
+    if (retired) {
+      throw new ConflictException(
+        id === 'contracts'
+          ? '合同管理已并入项目管理插件，无需安装或更新旧版合同管理'
+          : `插件「${id}」已被「${retired.replacedBy}」替代，无需单独安装`,
+      )
+    }
     const { index } = await this.fetchIndex()
     const installed: string[] = []
     await this.installRecursive(index, id, installed, new Set(), licenseKey)
@@ -274,6 +288,14 @@ export class RemoteMarketService implements OnModuleInit {
     visiting: Set<string>,
     licenseKey?: string,
   ): Promise<void> {
+    const retired = findRetiredPluginInfo(id)
+    if (retired) {
+      throw new ConflictException(
+        id === 'contracts'
+          ? '合同管理已并入项目管理插件，无需安装或更新旧版合同管理'
+          : `插件「${id}」已被「${retired.replacedBy}」替代，无需单独安装`,
+      )
+    }
     if (visiting.has(id)) throw new BadRequestException(`插件依赖存在循环：${id}`)
     visiting.add(id)
 
@@ -317,7 +339,17 @@ export class RemoteMarketService implements OnModuleInit {
         if (backupDir) fs.renameSync(target, backupDir)
         try {
           fs.renameSync(tmpDir, target)
-          if (backupDir) fs.rmSync(backupDir, { recursive: true, force: true })
+          // 新目录已就位即算安装成功；旧备份删除偶发 EPERM（文件句柄未释放）时
+          // 只记警告，不能向外抛错（否则 state.json 版本号未更新，界面显示装不上）
+          if (backupDir) {
+            try {
+              fs.rmSync(backupDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 })
+            } catch (cleanupErr) {
+              this.logger.warn(
+                `插件 ${id} 已更新完成，但旧备份目录暂未清理：${(cleanupErr as Error).message}`,
+              )
+            }
+          }
         } catch (error) {
           if (backupDir && !fs.existsSync(target)) fs.renameSync(backupDir, target)
           throw error

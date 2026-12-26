@@ -22,7 +22,7 @@ import { collectAccountReferences, registerAccountReference } from './account-re
 import { CompanyScopedRepository } from '../../common/company/company.repository'
 import { InjectCompanyRepo } from '../../common/company/company-repo.decorator'
 import { SystemService } from '../system/system.service'
-import { AuxValueService } from '../aux/aux-value.service'
+import { AuxValueService } from '../auxiliary/aux-value.service'
 import type { CurrentUser } from '../../common/interfaces/jwt-payload.interface'
 import type {
   CreateAccountDto,

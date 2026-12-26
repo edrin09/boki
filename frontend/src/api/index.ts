@@ -312,16 +312,11 @@ export const departmentApi = {
 export const projectApi = {
   list: (params?: Record<string, any>) => get<any>('/projects', params),
   options: (config?: RequestOptions) => get<any[]>('/projects/options', undefined, config),
-  ledger: () => get<any[]>('/projects/ledger'),
   detail: (id: string) => get<any>(`/projects/${id}`),
-  /** 导入合同 PDF，自动识别合同编号/金额/客户 */
-  parseContract: (file: File) => {
-    const form = new FormData()
-    form.append('file', file)
-    return post<any>('/projects/parse-contract', form)
-  },
   create: (data: any) => post('/projects', data),
   update: (id: string, data: any) => put(`/projects/${id}`, data),
+  end: (id: string) => post(`/projects/${id}/end`),
+  reopen: (id: string) => post(`/projects/${id}/reopen`),
   remove: (id: string) => del(`/projects/${id}`),
 }
 
@@ -347,25 +342,11 @@ export const voucherApi = {
   copy: (id: string) => get<any>(`/vouchers/${id}/copy`),
   create: (data: any) => post('/vouchers', data),
   update: (id: string, data: any) => put(`/vouchers/${id}`, data),
+  /** 审核凭证（审核通过即自动过账入账） */
   approve: (id: string) => post(`/vouchers/${id}/approve`),
+  /** 反审核凭证（已入账/已审核一步退回未审核草稿，并退出账簿与资金流水） */
   unapprove: (id: string, reason?: string) => post(`/vouchers/${id}/unapprove`, { reason }),
-  /** VO-09 记账：已审核 → 已入账（进入账簿并生成资金单据） */
-  post: (id: string) => post(`/vouchers/${id}/post`),
-  /** VO-09 取消记账：已入账 → 已审核（退出账簿并删除本凭证资金单据） */
-  unpost: (id: string) => post(`/vouchers/${id}/unpost`),
-  /** 批量记账：逐张处理，返回 { ok, failed } */
-  batchPost: (ids: string[]) =>
-    post<{ ok: Array<{ id: string; no: string }>; failed: Array<{ id: string; no: string; message: string }> }>(
-      '/vouchers/batch-post',
-      { ids },
-    ),
-  /** 批量取消记账：逐张处理，返回 { ok, failed } */
-  batchUnpost: (ids: string[]) =>
-    post<{ ok: Array<{ id: string; no: string }>; failed: Array<{ id: string; no: string; message: string }> }>(
-      '/vouchers/batch-unpost',
-      { ids },
-    ),
-  /** VO-15 批量审核：逐张复用单张审核校验，返回 { ok, failed } */
+  /** VO-15 批量审核（审核通过即自动入账）：逐张复用单张审核校验，返回 { ok, failed } */
   batchApprove: (ids: string[]) =>
     post<{ ok: Array<{ id: string; no: string }>; failed: Array<{ id: string; no: string; message: string }> }>(
       '/vouchers/batch-approve',
@@ -492,7 +473,7 @@ export const bankStmtApi = {
   summary: () => get<any>('/bank-stmt/summary'),
   reconcile: (bankAccountId: string, endPeriod?: number) =>
     get<any>('/bank-stmt/reconcile', { bankAccountId, endPeriod }),
-  book: (id: string, data: { bizType: string; accountId: string; summary?: string; employeeId?: string; partnerId?: string }) =>
+  book: (id: string, data: { bizType: string; accountId: string; summary?: string; employeeId?: string; partnerId?: string; projectId?: string; contractId?: string }) =>
     post<any>(`/bank-stmt/${id}/book`, data),
   batchBook: () => post<any>('/bank-stmt/batch-book', {}),
   /** 逐笔勾对候选匹配（CB-01/CB-04） */
@@ -770,6 +751,9 @@ export interface PluginManifest {
   /** 软依赖：仅共享数据/接口，停用后相关功能降级，不拦截、不隐藏 */
   optionalDependencies?: Record<string, string>
   permissions?: string[]
+  /** 本插件替代的旧插件 id 列表（如 projects 替代 contracts） */
+  replaces?: string[]
+  tables?: string[]
   contributes?: Record<string, any>
 }
 
@@ -861,4 +845,21 @@ export const pluginApi = {
   disable: (id: string) => post<PluginActionResult>(`/plugins/${id}/disable`),
   uninstall: (id: string, keepData = true) =>
     del<PluginActionResult>(`/plugins/${id}?keepData=${keepData}`),
+}
+
+/**
+ * 合同功能是否可用：
+ * - 已合并环境：projects 插件已启用加载且 manifest.replaces 包含 'contracts'
+ * - 旧独立环境：contracts 插件已启用加载
+ * 使用 manifests()（后端仅返回已启用且依赖满足的插件 manifest），避免 installed() 中停用项的误判。
+ */
+export async function isContractFeatureAvailable(): Promise<boolean> {
+  try {
+    const list = await pluginApi.manifests()
+    const manifests: any[] = Array.isArray(list) ? list : []
+    if (manifests.some((m) => m?.id === 'contracts')) return true
+    return manifests.some((m) => m?.id === 'projects' && Array.isArray(m.replaces) && m.replaces.includes('contracts'))
+  } catch {
+    return false
+  }
 }

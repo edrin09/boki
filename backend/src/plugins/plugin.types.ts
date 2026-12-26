@@ -41,6 +41,8 @@ export interface PluginManifest {
   signature?: string
   /** 卸载删除数据时的兜底表名（拿不到实体元数据时使用） */
   tables?: string[]
+  /** 本插件已吸收并替代的旧插件 id 列表；替代者包在磁盘存在时永久抑制被替代者（含替代者自身处于停用状态） */
+  replaces?: string[]
 }
 
 export interface PluginRouteContribution {
@@ -57,7 +59,7 @@ export interface PluginMenuContribution {
   title: string
   icon?: string
   path?: string
-  permission?: string
+  permission?: string | string[]
   children?: PluginMenuContribution[]
 }
 
@@ -71,6 +73,10 @@ export interface PluginStateEntry {
   version: string
   installedAt: string
   keepData?: boolean
+  /** 被哪个插件替代而退役（如 contracts 被 projects 替代） */
+  replacedBy?: string
+  /** 停用原因说明（供审计展示） */
+  disabledReason?: string
 }
 
 export interface PluginStateFile {

@@ -33,6 +33,13 @@ import { migration20261219P7Totp } from './20261219-05-p7-totp'
 import { migration20261219P7AuxDimension } from './20261219-06-p7-aux-dimension'
 import { migration20261224RestoreVoucherAttachments } from './20261224-01-restore-voucher-attachments'
 import { migration20261224RestoreInvoiceLinks } from './20261224-02-restore-invoice-links'
+import { migration20261225ReceiptContractLink } from './20261225-01-receipt-contract-link'
+import { migration20261225ProjectStatusAutoEnd } from './20261225-02-project-status-auto-end'
+import { migration20261225VoucherContractLink } from './20261225-03-voucher-contract-link'
+import { migration20261226VoucherAutoPost } from './20261226-01-voucher-auto-post'
+import { migration20261225MergeContractsPermission } from './20261225-04-merge-contracts-permission'
+import { migration20261226ReceiptVoucherStatusSync } from './20261226-02-receipt-voucher-status-sync'
+import { migration20261227ReceiptPartialIndexCleanup } from './20261227-01-receipt-partial-index-cleanup'
 
 /**
  * 内核迁移脚本清单（按 version 升序执行）。
@@ -78,6 +85,13 @@ export const CORE_MIGRATIONS: MigrationScript[] = [
   migration20261219P7AuxDimension,
   migration20261224RestoreVoucherAttachments,
   migration20261224RestoreInvoiceLinks,
+  migration20261225ReceiptContractLink,
+  migration20261225ProjectStatusAutoEnd,
+  migration20261225VoucherContractLink,
+  migration20261226VoucherAutoPost,
+  migration20261225MergeContractsPermission,
+  migration20261226ReceiptVoucherStatusSync,
+  migration20261227ReceiptPartialIndexCleanup,
 ]
 
 export type { MigrationContext, MigrationScript, PluginMigrationSource } from './types'

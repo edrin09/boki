@@ -29,7 +29,7 @@ export interface StreamOptions {
 
 const TARGET_RATE = 16000
 /** 等终稿的最长时间（超过则回退整段识别） */
-const FINAL_TIMEOUT_MS = 3000
+const FINAL_TIMEOUT_MS = 6000
 
 export async function startStreamingVoice(opts: StreamOptions): Promise<VoiceStreamSession> {
   const token = getToken()
@@ -44,7 +44,6 @@ export async function startStreamingVoice(opts: StreamOptions): Promise<VoiceStr
   const chunks: Float32Array[] = []
   const startedAt = Date.now()
   let statusTimer: number | undefined
-  let wsReady = false
   let stoppedSent = false
   let cleanedUp = false
 
@@ -53,10 +52,21 @@ export async function startStreamingVoice(opts: StreamOptions): Promise<VoiceStr
     finalResolve = resolve
   })
 
+  /** 下次待补发的 chunks 下标：WS 握手完成前的音频先留在 chunks，open 后按序补发，绝不丢开头 */
+  let nextSendIdx = 0
+  const flushPending = () => {
+    if (ws.readyState !== WebSocket.OPEN) return
+    while (nextSendIdx < chunks.length) {
+      const samples = chunks[nextSendIdx]
+      ws.send(floatToInt16(samples).buffer as ArrayBuffer)
+      nextSendIdx += 1
+    }
+  }
+
   // 事件处理器必须在任何 await 之前同步注册：
   // 本地握手可能在 getUserMedia 等待期间就完成，晚注册会错过 open / ready
   ws.onopen = () => {
-    wsReady = true
+    flushPending()
   }
   ws.onmessage = (ev) => {
     if (typeof ev.data !== 'string') return
@@ -67,7 +77,7 @@ export async function startStreamingVoice(opts: StreamOptions): Promise<VoiceStr
       return
     }
     if (msg.type === 'ready') {
-      wsReady = true
+      flushPending()
     } else if (msg.type === 'partial') {
       const text = (msg.text ?? '').trim()
       if (text) opts.onPartial?.(text)
@@ -75,15 +85,12 @@ export async function startStreamingVoice(opts: StreamOptions): Promise<VoiceStr
       finalResolve(msg.text ?? '')
     } else if (msg.type === 'error') {
       opts.onError?.(msg.message || '流式识别不可用')
-      wsReady = false
     }
   }
   ws.onerror = () => {
     if (!cleanedUp) opts.onError?.('流式识别连接失败，松开后将整段识别')
-    wsReady = false
   }
   ws.onclose = () => {
-    wsReady = false
     // 还在等终稿就直接按空文本，交由 wav 兜底
     finalResolve('')
   }
@@ -103,9 +110,9 @@ export async function startStreamingVoice(opts: StreamOptions): Promise<VoiceStr
     if (cleanedUp) return
     const input = e.inputBuffer.getChannelData(0)
     chunks.push(new Float32Array(input))
-    if (ws.readyState === WebSocket.OPEN && wsReady) {
-      ws.send(floatToInt16(input).buffer as ArrayBuffer)
-    }
+    // 只要 WebSocket 通道已 open 就立即发送（服务端在模型未就绪时会自行缓存 backlog）；
+    // 通道尚未 open 的帧留在 chunks，由 onopen / ready / stop 时的 flushPending 补发。
+    flushPending()
   }
 
   source.connect(processor)
@@ -149,8 +156,10 @@ export async function startStreamingVoice(opts: StreamOptions): Promise<VoiceStr
     normalPromise ??= (async () => {
       window.clearTimeout(maxTimer)
       cleanup()
+      // 停止前先把本地积压但尚未发出的音频全部推给服务端（WS 有序，stop 一定在音频之后到达）
+      flushPending()
       let text = ''
-      if (ws.readyState === WebSocket.OPEN && wsReady && !stoppedSent) {
+      if (ws.readyState === WebSocket.OPEN && !stoppedSent) {
         stoppedSent = true
         try {
           ws.send(JSON.stringify({ event: 'stop' }))

@@ -133,7 +133,7 @@ export class VouchersController {
   @Operation('全量校验凭证附件哈希')
   verifyAttachments(@Req() req: Request) {
     const user = getCurrentUser(req)
-    return this.vouchersService.verifyAttachments({ id: user.sub, nickname: user.nickname })
+    return this.vouchersService.verifyAttachments({ id: user.sub, nickname: user.nickname, permissions: user.permissions })
   }
 
   @Get(':id')
@@ -191,8 +191,8 @@ export class VouchersController {
 
   @Post(':id/attachments')
   @HttpCode(HttpStatus.OK)
-  @RequirePermissions('voucher:update')
-  @Operation('上传凭证附件')
+  @RequirePermissions('voucher:update', 'voucher:create')
+  @Operation('上传凭证附件（仅草稿可传）')
   @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
   uploadAttachment(
     @Param('id', ParseUUIDPipe) id: string,
@@ -200,19 +200,30 @@ export class VouchersController {
     @Req() req: Request,
   ) {
     const user = getCurrentUser(req)
-    return this.vouchersService.uploadAttachment(id, file, { id: user.sub, nickname: user.nickname })
+    return this.vouchersService.uploadAttachment(
+      id,
+      file,
+      { id: user.sub, nickname: user.nickname, permissions: user.permissions },
+      { allowCreateOnly: true },
+    )
   }
 
   /** 删除附件：DELETE :id/attachments/:attachmentId；查询列表并入 GET :id/evidence */
   @Delete(':id/attachments/:attachmentId')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions('voucher:update')
-  @Operation('移除凭证附件')
+  @Operation('移除凭证附件（仅草稿可移除）')
   unlinkAttachment(
     @Param('id', ParseUUIDPipe) id: string,
     @Param('attachmentId', ParseUUIDPipe) attachmentId: string,
+    @Req() req: Request,
   ) {
-    return this.vouchersService.unlinkAttachment(id, attachmentId)
+    const user = getCurrentUser(req)
+    return this.vouchersService.unlinkAttachment(id, attachmentId, {
+      id: user.sub,
+      nickname: user.nickname,
+      permissions: user.permissions,
+    })
   }
 
   @Get(':id/attachments/:attachmentId/download')
@@ -251,8 +262,14 @@ export class VouchersController {
   attachReceipt(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: AttachReceiptDto,
+    @Req() req: Request,
   ) {
-    return this.vouchersService.attachReceipt(id, dto.receiptId, dto.relationType)
+    const user = getCurrentUser(req)
+    return this.vouchersService.attachReceipt(id, dto.receiptId, dto.relationType, {
+      id: user.sub,
+      nickname: user.nickname,
+      permissions: user.permissions,
+    })
   }
 
   @Delete(':id/receipts/:receiptId')
@@ -262,45 +279,51 @@ export class VouchersController {
   detachReceipt(
     @Param('id', ParseUUIDPipe) id: string,
     @Param('receiptId', ParseUUIDPipe) receiptId: string,
+    @Req() req: Request,
   ) {
-    return this.vouchersService.detachReceipt(id, receiptId)
+    const user = getCurrentUser(req)
+    return this.vouchersService.detachReceipt(id, receiptId, {
+      id: user.sub,
+      nickname: user.nickname,
+      permissions: user.permissions,
+    })
   }
 
-  // ==================== VO-09 记账 / 取消记账 ====================
+  // ==================== VO-09 记账 / 取消记账（兼容旧版插件保留；正常审核已自动入账） ====================
   @Post(':id/post')
   @HttpCode(HttpStatus.OK)
   @RequireAllPermissions('voucher:approve', 'voucher:list')
-  @Operation('记账')
+  @Operation('记账（兼容旧版插件保留，审核已自动入账）')
   post(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
     const user = getCurrentUser(req)
-    return this.vouchersService.post(id, { id: user.sub, nickname: user.nickname })
+    return this.vouchersService.post(id, { id: user.sub, nickname: user.nickname, permissions: user.permissions })
   }
 
   @Post(':id/unpost')
   @HttpCode(HttpStatus.OK)
   @RequireAllPermissions('voucher:unapprove', 'voucher:list')
-  @Operation('取消记账')
+  @Operation('取消记账（兼容旧版插件保留，反审核已自动退回草稿）')
   unpost(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
     const user = getCurrentUser(req)
-    return this.vouchersService.unpost(id, { id: user.sub, nickname: user.nickname })
+    return this.vouchersService.unpost(id, { id: user.sub, nickname: user.nickname, permissions: user.permissions })
   }
 
   @Post('batch-post')
   @HttpCode(HttpStatus.OK)
   @RequireAllPermissions('voucher:approve', 'voucher:list')
-  @Operation('批量记账')
+  @Operation('批量记账（兼容旧版插件保留）')
   batchPost(@Body() dto: BatchPostDto, @Req() req: Request) {
     const user = getCurrentUser(req)
-    return this.vouchersService.batchPost(dto.ids, { id: user.sub, nickname: user.nickname })
+    return this.vouchersService.batchPost(dto.ids, { id: user.sub, nickname: user.nickname, permissions: user.permissions })
   }
 
   @Post('batch-unpost')
   @HttpCode(HttpStatus.OK)
   @RequireAllPermissions('voucher:unapprove', 'voucher:list')
-  @Operation('批量取消记账')
+  @Operation('批量取消记账（兼容旧版插件保留）')
   batchUnpost(@Body() dto: BatchPostDto, @Req() req: Request) {
     const user = getCurrentUser(req)
-    return this.vouchersService.batchUnpost(dto.ids, { id: user.sub, nickname: user.nickname })
+    return this.vouchersService.batchUnpost(dto.ids, { id: user.sub, nickname: user.nickname, permissions: user.permissions })
   }
 
   /** VO-15：批量审核（逐张复用审核校验，部分失败不影响成功项） */
@@ -310,7 +333,7 @@ export class VouchersController {
   @Operation('批量审核')
   batchApprove(@Body() dto: BatchApproveDto, @Req() req: Request) {
     const user = getCurrentUser(req)
-    return this.vouchersService.batchApprove(dto.ids, { id: user.sub, nickname: user.nickname })
+    return this.vouchersService.batchApprove(dto.ids, { id: user.sub, nickname: user.nickname, permissions: user.permissions })
   }
 
   /** VO-15：导出凭证 xlsx（ids 优先，否则按列表筛选条件） */
@@ -336,7 +359,7 @@ export class VouchersController {
   @Operation('获取凭证打印数据')
   printData(@Body() dto: ExportVouchersDto, @Req() req: Request) {
     const user = getCurrentUser(req)
-    return this.vouchersService.printData(dto, { id: user.sub, nickname: user.nickname }, dto.template)
+    return this.vouchersService.printData(dto, { id: user.sub, nickname: user.nickname, permissions: user.permissions }, dto.template)
   }
 
   /** GAP-10：服务端 PDF 凭证打印（写入 AU-07 打印日志） */
@@ -346,7 +369,7 @@ export class VouchersController {
   @Operation('打印凭证 PDF')
   async printPdf(@Body() dto: ExportVouchersDto, @Req() req: Request, @Res() res: Response) {
     const user = getCurrentUser(req)
-    const { buffer, filename } = await this.vouchersService.printPdf(dto, { id: user.sub, nickname: user.nickname }, dto.template)
+    const { buffer, filename } = await this.vouchersService.printPdf(dto, { id: user.sub, nickname: user.nickname, permissions: user.permissions }, dto.template)
     res.setHeader('Content-Type', 'application/pdf')
     res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`)
     res.setHeader('Content-Length', String(buffer.length))
@@ -363,7 +386,7 @@ export class VouchersController {
     @Req() req: Request,
   ) {
     const user = getCurrentUser(req)
-    return this.vouchersService.reverse(id, dto, { id: user.sub, nickname: user.nickname })
+    return this.vouchersService.reverse(id, dto, { id: user.sub, nickname: user.nickname, permissions: user.permissions })
   }
 
   @Post()
@@ -372,7 +395,7 @@ export class VouchersController {
   @Operation('新增凭证')
   create(@Body() dto: SaveVoucherDto, @Req() req: Request) {
     const user = getCurrentUser(req)
-    return this.vouchersService.create(dto, { id: user.sub, nickname: user.nickname })
+    return this.vouchersService.create(dto, { id: user.sub, nickname: user.nickname, permissions: user.permissions })
   }
 
   @Put(':id')
@@ -384,16 +407,16 @@ export class VouchersController {
     @Req() req: Request,
   ) {
     const user = getCurrentUser(req)
-    return this.vouchersService.update(id, dto, { id: user.sub, nickname: user.nickname })
+    return this.vouchersService.update(id, dto, { id: user.sub, nickname: user.nickname, permissions: user.permissions })
   }
 
   @Post(':id/approve')
   @HttpCode(HttpStatus.OK)
   @RequireAllPermissions('voucher:approve', 'voucher:list')
-  @Operation('审核凭证')
+  @Operation('审核凭证（审核通过即自动入账）')
   approve(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
     const user = getCurrentUser(req)
-    return this.vouchersService.approve(id, { id: user.sub, nickname: user.nickname })
+    return this.vouchersService.approve(id, { id: user.sub, nickname: user.nickname, permissions: user.permissions })
   }
 
   @Post(':id/unapprove')
@@ -406,7 +429,7 @@ export class VouchersController {
     @Req() req: Request,
   ) {
     const user = getCurrentUser(req)
-    return this.vouchersService.unapprove(id, { id: user.sub, nickname: user.nickname }, { reason })
+    return this.vouchersService.unapprove(id, { id: user.sub, nickname: user.nickname, permissions: user.permissions }, { reason })
   }
 
   @Post(':id/cancel')
@@ -419,7 +442,7 @@ export class VouchersController {
     @Req() req: Request,
   ) {
     const user = getCurrentUser(req)
-    return this.vouchersService.cancel(id, { id: user.sub, nickname: user.nickname }, reason)
+    return this.vouchersService.cancel(id, { id: user.sub, nickname: user.nickname, permissions: user.permissions }, reason)
   }
 
   @Delete(':id')
@@ -428,6 +451,6 @@ export class VouchersController {
   @Operation('删除凭证')
   remove(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
     const user = getCurrentUser(req)
-    return this.vouchersService.remove(id, { id: user.sub, nickname: user.nickname })
+    return this.vouchersService.remove(id, { id: user.sub, nickname: user.nickname, permissions: user.permissions })
   }
 }

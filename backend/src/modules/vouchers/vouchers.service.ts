@@ -3,8 +3,9 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  ForbiddenException,
 } from '@nestjs/common'
-import { DataSource, EntityManager, In, MoreThan, Repository } from 'typeorm'
+import { DataSource, EntityManager, In, Repository } from 'typeorm'
 import * as XLSX from 'xlsx'
 import { createHash, randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
@@ -14,8 +15,8 @@ import { Voucher } from '../../entities/voucher.entity'
 import { VoucherSeq } from '../../entities/voucher-seq.entity'
 import { VoucherEntry } from '../../entities/voucher-entry.entity'
 import { VoucherEntryAux } from '../../entities/aux-value.entity'
-import { AuxValueService } from '../aux/aux-value.service'
-import { CORE_AUX_FIELDS } from '../aux/aux-value.service'
+import { AuxValueService } from '../auxiliary/aux-value.service'
+import { CORE_AUX_FIELDS } from '../auxiliary/aux-value.service'
 import { VoucherRevision } from '../../entities/voucher-revision.entity'
 import { VoucherStatusLog } from '../../entities/voucher-status-log.entity'
 import { VoucherAttachment } from '../../entities/voucher-attachment.entity'
@@ -43,18 +44,34 @@ import { DEFAULT_ALLOW_SELF_APPROVAL } from '../../common/company/company.consta
 import type { PageResult, PaginationQueryDto } from '../../common/dto/pagination.dto'
 import type { SaveVoucherDto, VoucherEntryDto, ExportVouchersDto } from './dto/voucher.dto'
 import { runVoucherGuards } from './voucher-guard.registry'
+import { assertOperatorPermission, type VoucherOperator } from './voucher-permission.util'
+import { runVoucherLifecycleHooks, runVoucherWriteChecks, type VoucherLifecycleAction } from './voucher-lifecycle.registry'
+import { findContractLinker } from '../ai-bridge/contract-linker.registry'
 import {
   collectAuxHistory,
   collectEvidenceReceipts,
   collectSourceReceipts,
   findVoucherProvider,
   runAfterVoucherRemoved,
+  runVoucherStatusChangedInTx,
 } from './voucher-provider.registry'
 import { PeriodService } from '../period/period.service'
 import { SystemService } from '../system/system.service'
 import { readAttachment, writeAttachment } from '../../vault/attachment-cipher'
 import { BusinessPdfService } from '../../common/pdf/business-pdf.service'
 import { calcTaxFromBase, normalizeTaxRatePercent, splitTaxInclusive } from '../../common/utils/tax.util'
+
+/** approve() 的内部受控选项：证据豁免（不走 HTTP，仅限服务层受信调用） */
+export interface VoucherApproveOptions {
+  evidenceWaiver?: {
+    /** 豁免原因（必填，写入审计日志） */
+    reason: string
+    /** 来源，如 voice */
+    source?: string
+    /** 关联的 AI 审计记录 ID（语音指令审计） */
+    auditId?: string
+  }
+}
 
 interface NormalizedEntry {
   summary: string
@@ -164,7 +181,7 @@ export class VouchersService {
     method: string
     path: string
     voucher: Voucher
-    operator: { id: string; nickname: string }
+    operator: VoucherOperator
     reason?: string | null
     success?: boolean
     errorMsg?: string
@@ -204,12 +221,118 @@ export class VouchersService {
   }
 
   /** AU-04：凭证状态流转日志（需在业务事务内写入，失败操作不写） */
+  /**
+   * 在事务内为已过账（或即将过账）的非 cash_bank 凭证重建派生资金流水。
+   * CB-06：cash_bank 来源凭证的资金单据是主单据，绝不删除或重复生成。
+   * 红冲（isReversal）不代表真实资金收付，同样不生成。
+   */
+  /**
+   * 事务内清理某凭证名下全部派生资金流水，并同步解除指向这些流水的勾对匹配、重算银行流水行状态。
+   * CB-06：调用方须自行保证 voucher.sourceType !== CASH_BANK（主单据绝不删）。
+   */
+  private async purgeDerivedCashFlowsInTx(
+    manager: EntityManager,
+    voucherId: string,
+    companyId: string,
+    note = '关联凭证已反审核，已解除匹配，恢复为待确认',
+  ): Promise<void> {
+    const flows = await manager.find(CashFlow, { where: { voucherId, companyId } as any, select: ['id'] as any })
+    if (!flows.length) return
+    const flowIds = flows.map((f) => f.id)
+    const matches = await manager.find(BankReconcileMatch, {
+      where: { targetType: 'cash_flow', targetId: In(flowIds) } as any,
+    })
+    if (matches.length) {
+      await manager.delete(BankReconcileMatch, { targetType: 'cash_flow', targetId: In(flowIds) } as any)
+      const rowIds = [...new Set(matches.map((m) => m.stmtRowId))]
+      for (const rowId of rowIds) {
+        const row = await manager.findOne(BankStmtRow, { where: { id: rowId } })
+        if (!row || row.status === BankStmtStatus.BOOKED || row.status === BankStmtStatus.SKIPPED) continue
+        const remain = await manager.find(BankReconcileMatch, { where: { stmtRowId: rowId } as any })
+        const total = remain.reduce((a, m) => a + toCents(Number(m.matchedAmount)), 0)
+        const rowCents = toCents(Number(row.bankOut) > 0 ? Number(row.bankOut) : Number(row.bankIn))
+        if (total > 0 && total >= rowCents - 1) {
+          row.status = BankStmtStatus.MATCHED
+          row.matchInfo = `已匹配（${remain.length} 笔）`
+        } else if (total > 0) {
+          row.status = BankStmtStatus.PENDING
+          row.matchInfo = `部分匹配 ${fromCents(total)}/${fromCents(rowCents)}`
+        } else {
+          row.status = BankStmtStatus.PENDING
+          row.matchInfo = note
+        }
+        await manager.save(BankStmtRow, row)
+      }
+    }
+    await manager.delete(CashFlow, { voucherId, companyId })
+  }
+
+  private async syncDerivedCashFlowsInTx(
+    manager: EntityManager,
+    voucher: Voucher,
+    companyId: string,
+    operator: VoucherOperator,
+  ): Promise<void> {
+    if (voucher.sourceType === VoucherSource.CASH_BANK) return
+    await this.purgeDerivedCashFlowsInTx(manager, voucher.id, companyId, '关联凭证已重新入账，原资金流水勾对已解除')
+    if (voucher.isReversal) return
+    const rows = await manager.find(VoucherEntry, { where: { voucherId: voucher.id, companyId } })
+    if (!rows.length) return
+    const accountIds = Array.from(new Set(rows.map((r) => r.accountId).filter(Boolean)))
+    const accounts = accountIds.length
+      ? await manager.find(Account, { where: { id: In(accountIds), companyId } })
+      : []
+    const flags = new Map(accounts.map((a) => [a.id, a]))
+    const fluxEntries = rows.map((r) => {
+      const a = flags.get(r.accountId)
+      return {
+        ...r,
+        isBank: Boolean(a?.isBank),
+        isCash: Boolean(a?.isCash),
+      }
+    })
+    await this.syncCashFlowIfBank(voucher, fluxEntries, companyId, operator, manager)
+  }
+
+  /**
+   * 在事务内完成审核 + 自动过账（审核通过即入账）。
+   * 保留审核与过账双段状态日志，approvedBy 与 postedBy 同时留痕。
+   */
+  private async postOnApproveInTx(
+    manager: EntityManager,
+    txVoucher: Voucher,
+    fromStatus: VoucherStatus | string,
+    companyId: string,
+    operator: VoucherOperator,
+    reason?: string | null,
+    preserveApprover = false,
+  ): Promise<Voucher> {
+    const now = new Date()
+    txVoucher.status = VoucherStatus.POSTED
+    if (!preserveApprover || !txVoucher.approvedBy) {
+      txVoucher.approvedBy = operator.id
+      txVoucher.approvedByName = operator.nickname
+      txVoucher.approvedAt = now
+    }
+    txVoucher.postedBy = operator.id
+    txVoucher.postedByName = operator.nickname
+    txVoucher.postedAt = now
+    const saved = await manager.save(Voucher, txVoucher)
+    if (fromStatus !== VoucherStatus.APPROVED) {
+      await this.writeStatusLog(manager, saved, fromStatus, VoucherStatus.APPROVED, operator, reason ?? null)
+    }
+    await this.writeStatusLog(manager, saved, VoucherStatus.APPROVED, VoucherStatus.POSTED, operator, reason ?? null)
+    await this.syncDerivedCashFlowsInTx(manager, saved, companyId, operator)
+    await runVoucherStatusChangedInTx(saved, { action: 'posted', toStatus: VoucherStatus.POSTED, operator }, manager)
+    return saved
+  }
+
   private async writeStatusLog(
     manager: EntityManager,
     voucher: { id: string; companyId: string },
     fromStatus: string | null,
     toStatus: string,
-    operator: { id: string; nickname: string },
+    operator: VoucherOperator,
     reason?: string | null,
   ): Promise<void> {
     const row = manager.create(VoucherStatusLog, {
@@ -316,12 +439,14 @@ export class VouchersService {
     await this.auxValue.readEntries(allEntries)
     // VO-07：附件数与关联票据数实时取自明细表，手填的 attachments 不再作为展示值
     const evidence = await this.loadEvidenceCounts(list.map((v) => v.id))
+    const attachmentsMap = await this.loadAttachmentList(list.map((v) => v.id))
     // AU-07：打印次数与最近打印信息
     const printInfo = await this.loadPrintInfo(list.map((v) => v.id))
 
     return {
       list: list.map((v) => ({
         ...this.toVo(v, entriesMap.get(v.id) ?? [], evidence.get(v.id)),
+        attachmentList: attachmentsMap.get(v.id) ?? [],
         printCount: printInfo.get(v.id)?.printCount ?? 0,
         lastPrintedAt: printInfo.get(v.id)?.lastPrintedAt ?? null,
         lastPrintedBy: printInfo.get(v.id)?.lastOperatorName ?? null,
@@ -414,6 +539,252 @@ export class VouchersService {
     return result
   }
 
+  /** 批量加载凭证附件明细，供列表页直接展示并预览 */
+  /**
+   * 凭证记账 / 取消记账后的业务联动（如合同收款进度满额自动结束）。
+   * 回调失败只记录日志，不回滚已完成的凭证状态变更。
+   */
+  /** 校验凭证关联的项目/合同是否已结束：已结束项目禁止新录/审核/记账；
+   *  例外：挂合同的收款结算凭证（借方有银行/现金流入），合同/项目结束后补收尾款仍需可录入、审核、记账 */
+  private async assertWriteAllowed(
+    contractId: string | null | undefined,
+    entries: Array<{
+      projectId?: string | null
+      accountId?: string
+      accountCode?: string
+      debit?: number
+      credit?: number
+      aux?: VoucherEntryDto['aux']
+    }>,
+    voucherId?: string,
+    opts?: { isReversal?: boolean; voucherDate?: string },
+  ): Promise<void> {
+    const isReversal = Boolean(opts?.isReversal)
+    const cid = (contractId ?? '').trim()
+    // 一次加载涉及的全部科目：用于合同回款判定，并把 accountId 映射为 accountCode 供写校验钩子使用
+    const allAccountIds = Array.from(new Set(entries.map((e) => e.accountId).filter(Boolean) as string[]))
+    const accMap = new Map<string, Account>()
+    if (allAccountIds.length) {
+      const accs = await this.accountRepo.find({ where: { id: In(allAccountIds) } })
+      for (const a of accs) accMap.set(a.id, a)
+    }
+    let isContractSettlementInflow = false
+    if (cid) {
+      isContractSettlementInflow = entries.some(
+        (e) => (Number(e.debit) || 0) > 0 && e.accountId && (Number(accMap.get(e.accountId)?.isBank) === 1 || Number(accMap.get(e.accountId)?.isCash) === 1),
+      )
+    }
+    const projectIds = Array.from(new Set(
+      entries
+        .map((e) => {
+          if (e.projectId) return e.projectId
+          if (Array.isArray(e.aux)) {
+            return e.aux.find((a) => a.dimensionCode === 'project')?.valueId ?? null
+          }
+          return e.aux?.project ?? null
+        })
+        .filter(Boolean) as string[],
+    ))
+    if (projectIds.length) {
+      const projects = await this.projectRepo.find({ where: { id: In(projectIds) } })
+      // 红冲（同方向负数分录）是对已入账历史的冲销回落，允许冲销已自动结束项目的尾款凭证，使其收款回落并恢复项目/合同
+      const ended = isContractSettlementInflow || isReversal ? [] : projects.filter((p) => Number(p.status) === 0)
+      if (ended.length) {
+        throw new BadRequestException(`项目「${ended.map((p) => p.name).join('、')}」已结束，不能再录入或入账凭证`)
+      }
+    }
+    if (cid) {
+      const linker = findContractLinker()
+      if (linker?.assertCanReceive) {
+        await linker.assertCanReceive(cid)
+      } else {
+        const rows: Array<{ name: string; status: number }> = await this.dataSource.query(
+          'SELECT name, status FROM fin_contract WHERE id = ? LIMIT 1',
+          [cid],
+        )
+        if (rows[0] && Number(rows[0].status) === 0) {
+          throw new BadRequestException(`合同「${rows[0].name}」已结束，不能再录入关联收款或凭证`)
+        }
+      }
+    }
+    await runVoucherWriteChecks({
+      contractId: cid || null,
+      voucherId,
+      voucherDate: opts?.voucherDate,
+      entries: entries.map((e) => ({
+        projectId:
+          e.projectId ??
+          (Array.isArray(e.aux)
+            ? e.aux.find((a) => a.dimensionCode === 'project')?.valueId ?? null
+            : e.aux?.project ?? null),
+        accountCode: e.accountCode ?? (e.accountId ? accMap.get(e.accountId)?.code : undefined),
+        debit: e.debit,
+        credit: e.credit,
+      })),
+    })
+  }
+
+  /** 实时按数据库角色查询用户是否拥有某权限（防伪造 operator.permissions，供业务自动入账/级联删除复核） */
+  async userHasPermission(userId: string | null | undefined, permission: string): Promise<boolean> {
+    if (!userId || userId === 'system') return false
+    const rows = await this.dataSource.query(
+      `SELECT p.code AS code
+       FROM sys_user u
+       INNER JOIN sys_user_role ur ON ur.user_id = u.id
+       INNER JOIN sys_role_permission rp ON rp.role_id = ur.role_id
+       INNER JOIN sys_permission p ON p.id = rp.permission_id
+       WHERE u.id = ? AND u.status = 1 AND p.code = ?
+       LIMIT 1`,
+      [userId, permission],
+    )
+    return Array.isArray(rows) && rows.length > 0
+  }
+
+  /** 自审分离校验：制单人与审核人必须分离，除非账套显式开启「允许制单人自审」 */
+  private async assertSelfApprovalAllowed(createdBy: string | null | undefined, operatorId: string): Promise<void> {
+    if (createdBy && createdBy === operatorId) {
+      const allowed = await this.allowSelfApproval()
+      if (!allowed) {
+        throw new BadRequestException(
+          '不能审核自己录入的凭证：请由他人审核；单人账套可在「设置-公司信息-账套模式」开启「允许制单人自审」',
+        )
+      }
+    }
+  }
+
+  /** 凭证字是否货币资金科目（库存现金/银行存款/其他货币资金） */
+  private isCashAccountCode(code: string): boolean {
+    return ['1001', '1002', '1012'].some((p) => code === p || code.startsWith(`${p}.`))
+  }
+
+  /**
+   * 是否为「收款结清」类凭证：借方有货币资金流入、贷方为非货币资金科目。
+   * 证据豁免仅允许用于此类凭证，普通凭证（付款、转账、费用、收入确认等）一律不适用。
+   */
+  private isReceiptSettleEntries(entries: Array<{ accountCode?: string | null; debit?: any; credit?: any }>): boolean {
+    let cashDebit = false
+    let nonCashCredit = false
+    for (const e of entries) {
+      const code = String(e.accountCode ?? '')
+      if (this.isCashAccountCode(code) && Number(e.debit ?? 0) > 0) cashDebit = true
+      if (!this.isCashAccountCode(code) && Number(e.credit ?? 0) > 0) nonCashCredit = true
+    }
+    return cashDebit && nonCashCredit
+  }
+
+  /**
+   * 附件 / 关联票据门槛校验（VO-07，白名单除外）。
+   * 返回 true 表示本次按受控证据豁免放行（已写审计日志留痕）。
+   */
+  private async assertVoucherEvidence(
+    id: string,
+    word: string,
+    voucher?: { isReversal?: boolean; reversalOfId?: string | null } | null,
+    waiver?: { reason: string; source?: string; auditId?: string; operator?: VoucherOperator },
+  ): Promise<boolean> {
+    // 红字冲销凭证（reverse() 生成，带 isReversal + reversalOfId 双向关联）本身即是对已附单据原凭证的冲销凭证，
+    // 不另附原始票据；其退草稿后重新审核时不应被零附件门槛卡死（isReversal/reversalOfId 仅 reverse() 内部写入，外部 DTO 不可伪造）
+    if (voucher?.isReversal && voucher.reversalOfId) return false
+    const whitelist = await this.resolveZeroAttachmentWhitelist()
+    if (whitelist.has(word)) return false
+    const evidence = await this.loadEvidenceCounts([id])
+    const counts = evidence.get(id) ?? { attachments: 0, receiptCount: 0 }
+    if (counts.attachments + counts.receiptCount === 0) {
+      // 受控豁免：仅限内部受信调用方（语音收款结清确认入账）显式传入原因，
+      // 且凭证本身必须是收款凭证（调用方 approve 已校验）；放行同时写操作日志留痕，事后可审计追溯。
+      if (waiver && String(waiver.reason ?? '').trim()) {
+        await this.systemService.record({
+          entityType: 'voucher',
+          recordId: id,
+          userId: waiver.operator?.id ?? null,
+          username: waiver.operator?.nickname || waiver.operator?.id || null,
+          module: 'voucher',
+          action: '凭证附件豁免（收款结清）',
+          method: 'POST',
+          path: `/vouchers/${id}/approve`,
+          params: JSON.stringify({
+            voucherId: id,
+            word,
+            reason: String(waiver.reason).trim(),
+            source: waiver.source ?? null,
+            auditId: waiver.auditId ?? null,
+            operatorId: waiver.operator?.id ?? null,
+            operatorName: waiver.operator?.nickname ?? null,
+            note: '凭证未附附件/关联票据，按收款结清确认入账的证据豁免放行并留痕',
+          }),
+          success: true,
+        })
+        return true
+      }
+      throw new BadRequestException('凭证未附任何单据，请先上传附件或关联票据')
+    }
+    return false
+  }
+
+  /** 附件/票据关系变更前置校验：仅草稿可改；非本人草稿须具备 voucher:update */
+  private async assertEvidenceEditable(
+    voucher: Voucher,
+    operator?: VoucherOperator,
+    opts?: { allowCreateOnly?: boolean },
+  ): Promise<void> {
+    if (voucher.status !== VoucherStatus.DRAFT) {
+      throw new BadRequestException('仅未审核（草稿）凭证可变更附件或关联票据')
+    }
+    if (!operator) return // 内部兼容调用（仅允许已断言过状态的场景）
+    const isOwner = voucher.createdBy && voucher.createdBy === operator.id
+    const canUpdate = await this.operatorHasPermission(operator, 'voucher:update')
+    if (isOwner && (canUpdate || opts?.allowCreateOnly)) return
+    if (canUpdate) return
+    throw new ForbiddenException('无权修改他人凭证的附件或票据关联（需要凭证修改权限）')
+  }
+
+  private async operatorHasPermission(operator: VoucherOperator, permission: string): Promise<boolean> {
+    if (Array.isArray(operator.permissions)) return operator.permissions.includes(permission)
+    return this.userHasPermission(operator.id, permission)
+  }
+
+  /** 凭证提交后钩子触发：仅当凭证当前确为 POSTED 时触发 approved + posted 生命周期联动 */
+  async flushPostCommitLifecycle(ids: Array<string | null | undefined>): Promise<void> {
+    const uniq = [...new Set(ids.filter((x): x is string => Boolean(x)))]
+    for (const id of uniq) {
+      const fresh = await this.voucherRepo.findOne({ where: { id } })
+      if (fresh && fresh.status === VoucherStatus.POSTED) {
+        await this.runLifecycleHooks(fresh, 'approved')
+        await this.runLifecycleHooks(fresh, 'posted')
+      }
+    }
+  }
+
+  private async runLifecycleHooks(
+    voucher: Voucher,
+    action: VoucherLifecycleAction,
+  ): Promise<void> {
+    await runVoucherLifecycleHooks(voucher, action, (_hook, err) => {
+      this.logger.warn(`凭证联动失败（${action}, ${voucher.id}）：${(err as Error)?.message ?? err}`)
+    })
+  }
+
+  private async loadAttachmentList(voucherIds: string[]): Promise<Map<string, any[]>> {
+    const result = new Map<string, any[]>()
+    if (!voucherIds.length) return result
+    const rows = await this.attachmentRepo.find({
+      where: { voucherId: In(voucherIds) },
+      order: { uploadedAt: 'ASC' },
+    })
+    for (const a of rows) {
+      if (!result.has(a.voucherId)) result.set(a.voucherId, [])
+      result.get(a.voucherId)!.push({
+        id: a.id,
+        fileName: a.fileName,
+        fileSize: a.fileSize,
+        mimeType: a.mimeType,
+        uploadedAt: a.uploadedAt,
+        previewable: a.mimeType === 'application/pdf' || /^image\//i.test(a.mimeType || '') || /\.(pdf|png|jpe?g|webp|gif|bmp)$/i.test(a.fileName || ''),
+      })
+    }
+    return result
+  }
+
   /** 凭证详情（含分录与辅助核算名称） */
   async findOne(id: string): Promise<any> {
     const voucher = await this.voucherRepo.findOne({ where: { id } })
@@ -433,9 +804,11 @@ export class VouchersService {
     await this.auxValue.readEntries(entries)
     const sourceReceipts = await this.loadSourceReceipts([id])
     const evidence = await this.loadEvidenceCounts([id])
+    const attachmentsMap = await this.loadAttachmentList([id])
 
     return {
       ...this.toVo(voucher, entries, evidence.get(id)),
+      attachmentList: attachmentsMap.get(id) ?? [],
       sourceReceipt: sourceReceipts.get(id) ?? null,
       entries: entries.map((e) => ({
         id: e.id,
@@ -708,7 +1081,8 @@ export class VouchersService {
   async reverse(
     id: string,
     dto: { reversalDate?: string; reason?: string },
-    operator: { id: string; nickname: string },
+    operator: VoucherOperator,
+    manager?: EntityManager,
   ): Promise<any> {
     const original = await this.voucherRepo.findOne({ where: { id } })
     if (!original) throw new NotFoundException('凭证不存在')
@@ -728,7 +1102,6 @@ export class VouchersService {
       if (original.sourceType === VoucherSource.CLOSING) {
         throw new BadRequestException('结转凭证请通过「期末结转-取消结转」处理')
       }
-
       if (original.status === VoucherStatus.DRAFT) {
         throw new BadRequestException('仅「已审核」或「已入账」的凭证可以红冲，草稿请直接删除或修改')
       }
@@ -752,12 +1125,10 @@ export class VouchersService {
       // 业务侧保护扩展点（如工资发放垫付资金占用锁定），须在生成红冲凭证前拦截
       await runVoucherGuards(original, 'reverse')
 
-      // 红冲日期默认取原凭证期间末日：保证同期红冲时本期发生额借贷自然抵减为 0，不虚增。
       const reversalDate = dto.reversalDate ?? periodEndDate(original.period)
       const reversalPeriod = toPeriod(reversalDate)
       if (!reversalPeriod) throw new BadRequestException('红冲日期不合法')
 
-      // 跨期红冲会把冲销落在另一个期间，必须留原因说明业务动因（审计可追溯）。
       const trimmedReason = (dto.reason ?? '').trim()
       if (reversalPeriod !== original.period && trimmedReason.length < 2) {
         throw new BadRequestException('跨期红冲必须填写冲销原因')
@@ -766,41 +1137,73 @@ export class VouchersService {
       const originalLabel = `${original.word}-${String(original.voucherNo).padStart(4, '0')}`
       const reasonText = trimmedReason ? `：${trimmedReason}` : ''
 
-      // 同方向负数冲销（VO-11）：原借方 X 记 `debit = -X`，原贷方 Y 记 `credit = -Y`，
-      // 不对调借贷方向。这样冲销凭证与原凭证方向一致、金额取负，本期发生额相加即为 0，
-      // 既满足「红字冲销」的会计口径，也不会像旧的借贷对调写法那样让本期借方/贷方发生额双倍虚增。
-      const negate = (value: number | null | undefined): number | undefined => {
-        const cents = toCents(value)
-        return cents === 0 ? undefined : fromCents(-cents)
+      // 同方向负数冲销（VO-11）：原借方 X 记 debit=-X，原贷方 Y 记 credit=-Y。
+      // 创建红冲凭证（直接 POSTED）与双向关联回写、原凭证 reversed_by_id 占位必须在同一事务：
+      // 任一步失败整体回滚，绝不留「红冲凭证已入账但原凭证未标记」或「并发重复红冲」。
+      const writeReversal = async (tx: EntityManager) => {
+        const claimed = await tx
+          .createQueryBuilder()
+          .update(Voucher)
+          .set({ reversedById: '__reversing__' })
+          .where('id = :id AND company_id = :companyId AND reversed_by_id IS NULL AND deleted_at IS NULL', {
+            id,
+            companyId: original.companyId,
+          })
+          .execute()
+        if (!claimed.affected) {
+          throw new BadRequestException('该凭证已被红冲，不可重复红冲')
+        }
+        const reversedVo = await this.create(
+          {
+            word: original.word,
+            voucherDate: reversalDate,
+            entries: resolvedOriginal.map((e) => ({
+              summary: e.summary ? `红冲 ${e.summary}` : '红字冲销',
+              accountId: e.accountId,
+              partnerId: e.partnerId ?? undefined,
+              departmentId: e.departmentId ?? undefined,
+              projectId: e.projectId ?? undefined,
+              employeeId: e.employeeId ?? undefined,
+              aux: Object.fromEntries(Object.entries(e.aux ?? {}).map(([code, ref]) => [code, ref.valueId])),
+              debit: toCents(e.debit) === 0 ? undefined : fromCents(-toCents(e.debit)),
+              credit: toCents(e.credit) === 0 ? undefined : fromCents(-toCents(e.credit)),
+            })),
+            remark: `红字冲销 ${originalLabel} 号凭证${reasonText}`,
+            contractId: original.contractId ?? undefined,
+          },
+          operator,
+          true,
+          { type: VoucherSource.MANUAL, id: null, isReversal: true },
+          tx,
+          true, // D1：红冲凭证直接入账；isReversal=true 不生成资金流水
+        )
+        await tx.update(Voucher, { id: reversedVo.id }, { reversalOfId: id } as any)
+        await tx.update(Voucher, { id }, { reversedById: reversedVo.id })
+        // 原凭证虽仍为 posted 但已被红字冲销：事务内通知 provider 释放其主票据回 parsed（与作废/删除释放口径一致）
+        await runVoucherStatusChangedInTx(
+          { ...original, reversedById: reversedVo.id },
+          { action: 'reversed', toStatus: original.status, operator },
+          tx,
+        )
+        // 原凭证已被红字冲销，其派生（非主单据）资金流水一并退出资金台账，避免现金银行列表虚增收支；
+        // CB-06：cash_bank 主资金单据绝不删除（主单据与凭证解耦，冲销关系在凭证层体现）。
+        if (original.sourceType !== VoucherSource.CASH_BANK) {
+          await this.purgeDerivedCashFlowsInTx(tx, id, original.companyId, '关联凭证已被红冲，原派生资金流水已清理')
+        }
+        await this.writeStatusLog(tx, original, original.status, original.status, operator, `已被红冲：${reversedVo.word}-${String(reversedVo.voucherNo).padStart(4, '0')}${reasonText}`)
+        return reversedVo
       }
-
-      const reversed = await this.create(
-        {
-          word: original.word,
-          voucherDate: reversalDate,
-          entries: resolvedOriginal.map((e) => ({
-            summary: e.summary ? `红冲 ${e.summary}` : '红字冲销',
-            accountId: e.accountId,
-            partnerId: e.partnerId ?? undefined,
-            departmentId: e.departmentId ?? undefined,
-            projectId: e.projectId ?? undefined,
-            employeeId: e.employeeId ?? undefined,
-            aux: Object.fromEntries(Object.entries(e.aux ?? {}).map(([code, ref]) => [code, ref.valueId])),
-            debit: negate(e.debit),
-            credit: negate(e.credit),
-          })),
-          remark: `红字冲销 ${originalLabel} 号凭证${reasonText}`,
-        },
-        operator,
-        true,
-        { type: VoucherSource.MANUAL, id: null, isReversal: true },
-        undefined,
-        true, // D1：红冲凭证直接入账；红冲为负数冲销，不生成资金流水
-      )
-
-      // 建立双向关联（isReversal 已在 create 写入时落库，这里只补原凭证指针）
-      await this.voucherRepo.update({ id: reversed.id }, { reversalOfId: id })
-      await this.voucherRepo.update({ id }, { reversedById: reversed.id })
+      // 外部已开事务（如固定资产批量撤销折旧/处置）时并入外部事务：绝不在外层未提交事务内再抢 withVoucherTxLock 造成死锁
+      const reversed = manager
+        ? await writeReversal(manager)
+        : await this.runWithVoucherTxRetry((tx) => writeReversal(tx))
+      if (!manager) {
+        const fresh = await this.voucherRepo.findOne({ where: { id: reversed.id } })
+        if (fresh) {
+          await this.runLifecycleHooks(fresh, 'approved')
+          await this.runLifecycleHooks(fresh, 'posted')
+        }
+      }
 
       await audit(true, undefined, {
         reversalId: reversed.id,
@@ -832,7 +1235,7 @@ export class VouchersService {
    */
   async create(
     dto: SaveVoucherDto,
-    operator: { id: string; nickname: string },
+    operator: VoucherOperator,
     autoApprove = false,
     source?: { type: VoucherSource; id: string | null; isReversal?: boolean },
     manager?: EntityManager,
@@ -840,8 +1243,16 @@ export class VouchersService {
   ): Promise<any> {
     const period = toPeriod(dto.voucherDate)
     if (!period) throw new BadRequestException('凭证日期不合法')
-    await this.assertPeriodOpen(period)
+    await this.assertPeriodOpen(period, source?.type === VoucherSource.CLOSING)
 
+    // autoPost 仅由期末结转（books:closing）与红冲（voucher:reverse）内部传入，权限在各自入口收口；
+    // 业务单据 autoApprove 直接入账属于审核行为，必须具备 voucher:approve 权限，且受账套自审开关约束（禁止自审时降级为草稿）。
+    if (autoApprove && !autoPost) {
+      await assertOperatorPermission(this.dataSource, operator, 'voucher:approve', '审核凭证')
+    }
+    const doPostOuter = autoPost || (autoApprove ? await this.allowSelfApproval() : false)
+
+    await this.assertWriteAllowed(dto.contractId, dto.entries, undefined, { isReversal: Boolean(source?.isReversal), voucherDate: dto.voucherDate })
     const { entries, warnings: taxWarnings } = await this.normalizeEntries(dto.entries)
     const totals = this.sumEntries(entries)
     // 红冲凭证在写入时就要带上 is_reversal，否则 reverse() 事后补写时
@@ -854,7 +1265,9 @@ export class VouchersService {
       // VO-16：来源单据 ID 非空；手工/红冲凭证固定 'MANUAL'
       const rawSourceId = typeof source?.id === 'string' ? source.id.trim() : ''
       const sourceId = rawSourceId || 'MANUAL'
-      const approved = autoApprove || autoPost
+      const approved = doPostOuter
+      // 审核即自动入账：通过权限与自审闸门后直接落 POSTED，不再产生停留在「已审核待记账」的中间态
+      const doPost = doPostOuter
       const now = new Date()
       const voucher = manager.create(Voucher, {
         companyId,
@@ -865,21 +1278,21 @@ export class VouchersService {
         entryCount: entries.length,
         debitTotal: totals.debit,
         creditTotal: totals.credit,
-        // D1：自动过账时同时具备审核与记账留痕，状态直接为已入账
-        status: autoPost ? VoucherStatus.POSTED : approved ? VoucherStatus.APPROVED : VoucherStatus.DRAFT,
+        status: doPost ? VoucherStatus.POSTED : VoucherStatus.DRAFT,
         attachments: dto.attachments ?? 0,
         remark: dto.remark ?? null,
         sourceType: source?.type ?? VoucherSource.MANUAL,
         sourceId,
+        contractId: dto.contractId?.trim() || null,
         isReversal,
         createdBy: operator.id,
         createdByName: operator.nickname,
         approvedBy: approved ? operator.id : null,
         approvedByName: approved ? operator.nickname : null,
         approvedAt: approved ? now : null,
-        postedBy: autoPost ? operator.id : null,
-        postedByName: autoPost ? operator.nickname : null,
-        postedAt: autoPost ? now : null,
+        postedBy: doPost ? operator.id : null,
+        postedByName: doPost ? operator.nickname : null,
+        postedAt: doPost ? now : null,
       })
       const savedVoucher = await manager.save(Voucher, voucher)
 
@@ -901,25 +1314,33 @@ export class VouchersService {
       if (approved) {
         await this.writeStatusLog(manager, savedVoucher, VoucherStatus.DRAFT, VoucherStatus.APPROVED, operator)
       }
-      if (autoPost) {
+      if (doPost) {
         await this.writeStatusLog(manager, savedVoucher, VoucherStatus.APPROVED, VoucherStatus.POSTED, operator)
       }
 
-      // D4：只有真正过账（POSTED）的凭证才生成资金单据。
-      // 草稿、仅审核通过（APPROVED）的凭证均不进入资金台账；红冲不代表真实资金流动，不联动。
-      // cash_bank 来源由其自身单据维护，也跳过，避免重复。
+      // 只有已过账（POSTED）的凭证才生成派生资金单据；红冲与 cash_bank 主单据除外
       if (
-        autoPost &&
+        doPost &&
         source?.type !== VoucherSource.CASH_BANK &&
         !isReversal
       ) {
         await this.syncCashFlowIfBank(savedVoucher, entries, companyId, operator, manager)
+      }
+      if (doPost) {
+        await runVoucherStatusChangedInTx(savedVoucher, { action: 'posted', toStatus: VoucherStatus.POSTED, operator }, manager)
       }
 
       return this.toVo(savedVoucher, rows)
     }
 
     const created = manager ? await write(manager, false) : await this.runWithVoucherTxRetry((tx, resync) => write(tx, resync))
+    // 审核即自动入账：仅当凭证在自有事务中落库并已提交时，立即触发事务后生命周期钩子；
+    // 若并入了调用方的外部事务（manager 非空），绝不提前触发（外层回滚会留下错误副作用），由最外层提交后调 flushPostCommitLifecycle。
+    if (doPostOuter && created?.id) {
+      if (!manager) {
+        await this.flushPostCommitLifecycle([created.id])
+      }
+    }
     // AU-03：新增凭证落结构化操作日志（实体 voucher + 新凭证 ID + after 摘要）
     await this.systemService.recordChange({
       entityType: 'voucher',
@@ -956,14 +1377,16 @@ export class VouchersService {
   async update(
     id: string,
     dto: SaveVoucherDto,
-    operator: { id: string; nickname: string },
+    operator: VoucherOperator,
     autoApprove = false,
   ): Promise<any> {
+    // 无凭证审核权限（或账套禁止自审）时，update 的自动审核参数一律降级为普通草稿保存
+    let effectiveUpdateAutoApprove = false
     const voucher = await this.voucherRepo.findOne({ where: { id } })
     if (!voucher) throw new NotFoundException('凭证不存在')
-    // D3：POSTED 必须显式先取消记账；APPROVED 先反审核；仅 DRAFT 可直接改
+    // 仅草稿可直接修改；已入账/已审核凭证统一先反审核退回草稿
     if (voucher.status === VoucherStatus.POSTED) {
-      throw new BadRequestException('凭证已入账，请先取消记账后再修改')
+      throw new BadRequestException('凭证已入账，请先反审核后再修改')
     }
     if (voucher.status === VoucherStatus.APPROVED) {
       throw new BadRequestException('凭证已审核，请先反审核后再修改')
@@ -975,11 +1398,19 @@ export class VouchersService {
       throw new BadRequestException('结转凭证不可直接修改，请通过「期末结转-取消结转」处理')
     }
     await this.assertPeriodOpen(voucher.period)
+    if (autoApprove && (await this.operatorHasPermission(operator, 'voucher:approve'))) {
+      // 制单人与审核人一致且账套禁止自审时，自动降级为草稿保存（不抛错打断编辑）
+      if (!(voucher.createdBy === operator.id && !(await this.allowSelfApproval()))) {
+        effectiveUpdateAutoApprove = true
+      }
+    }
 
     const period = toPeriod(dto.voucherDate)
     if (!period) throw new BadRequestException('凭证日期不合法')
     if (period !== voucher.period) await this.assertPeriodOpen(period)
 
+    const contractId = dto.contractId !== undefined ? (dto.contractId?.trim() || null) : (voucher.contractId ?? null)
+    await this.assertWriteAllowed(contractId, dto.entries, id, { voucherDate: dto.voucherDate })
     const { entries, warnings: taxWarnings } = await this.normalizeEntries(dto.entries)
     const totals = this.sumEntries(entries)
     const companyId = requireCompanyId()
@@ -991,7 +1422,7 @@ export class VouchersService {
       const txVoucher = await manager.findOne(Voucher, { where: { id, companyId } })
       if (!txVoucher) throw new NotFoundException('凭证不存在')
       if (txVoucher.status !== VoucherStatus.DRAFT) {
-        throw new BadRequestException('仅草稿凭证可以修改，请先取消记账或反审核')
+        throw new BadRequestException('仅草稿凭证可以修改，请先反审核')
       }
 
       let voucherNo = txVoucher.voucherNo
@@ -1133,21 +1564,20 @@ export class VouchersService {
       txVoucher.creditTotal = totals.credit
       txVoucher.attachments = dto.attachments ?? txVoucher.attachments ?? 0
       txVoucher.remark = dto.remark ?? null
-      if (autoApprove) {
-        txVoucher.status = VoucherStatus.APPROVED
-        txVoucher.approvedBy = operator.id
-        txVoucher.approvedByName = operator.nickname
-        txVoucher.approvedAt = new Date()
-      }
-      const saved = await manager.save(Voucher, txVoucher)
-      if (autoApprove) {
-        // AU-04：草稿编辑时自动审核同事务记录状态流转
-        await this.writeStatusLog(manager, saved, VoucherStatus.DRAFT, VoucherStatus.APPROVED, operator)
-      }
-      // D4：update 不生成资金单据；如历史上残留草稿/已审凭证的流水，保存时清除旧值，待记账时重建。
-      // CB-06：cash_bank 来源凭证的资金单据是主单据（其 voucherId 指向本凭证），不得当派生流水清除。
-      if (txVoucher.sourceType !== VoucherSource.CASH_BANK) {
-        await manager.delete(CashFlow, { voucherId: id, companyId })
+      txVoucher.contractId = contractId
+      let saved: Voucher
+      if (effectiveUpdateAutoApprove) {
+        // 编辑并直接入账（autoApprove）与人工点审核同口径：须有附件或关联票据（或凭证字在白名单、红字冲销凭证）
+        await this.assertVoucherEvidence(id, dto.word, txVoucher)
+        // 审核即自动入账：编辑后要求自动审核的场景直接过账并生成资金流水
+        saved = await this.postOnApproveInTx(manager, txVoucher, VoucherStatus.DRAFT, companyId, operator)
+      } else {
+        saved = await manager.save(Voucher, txVoucher)
+        // 非过账保存（草稿）清理任何历史残留派生资金流水；
+        // CB-06：cash_bank 来源凭证的资金单据是主单据（其 voucherId 指向本凭证），不得清除。
+        if (saved.sourceType !== VoucherSource.CASH_BANK) {
+          await this.purgeDerivedCashFlowsInTx(manager, id, companyId, '关联草稿凭证已修改，原资金流水勾对已解除')
+        }
       }
       auditAfter = {
         status: saved.status,
@@ -1167,6 +1597,10 @@ export class VouchersService {
       }
       return this.toVo(saved, resultRows)
     })
+    // 编辑时自动审核（autoApprove=true）：事务提交后触发审核与过账联动钩子
+    if (effectiveUpdateAutoApprove && updated?.id) {
+      await this.flushPostCommitLifecycle([updated.id])
+    }
     // AU-03：显式记录修改前后值（谁把金额从多少改成多少）
     await this.systemService.recordChange({
       entityType: 'voucher',
@@ -1196,16 +1630,26 @@ export class VouchersService {
    */
   async remove(
     id: string,
-    operator: { id: string; nickname: string },
-    options?: { allowClosing?: boolean },
+    operator: VoucherOperator,
+    options?: {
+      allowClosing?: boolean
+      bypassStatusCheck?: boolean
+      bypassPermissions?: boolean
+      /** 是否同步删除关联的主票据台账（默认：非内部 bypass 删除即为 true，内部清理草稿时仅释放票据） */
+      cascadeDeleteReceipts?: boolean
+    },
   ): Promise<{ message: string }> {
+    if (!options?.bypassPermissions) {
+      await assertOperatorPermission(this.dataSource, operator, 'voucher:delete', '删除凭证')
+    }
+    const cascadeDeleteReceipts = options?.cascadeDeleteReceipts ?? !options?.bypassPermissions
     const voucher = await this.voucherRepo.findOne({ where: { id } })
     if (!voucher) throw new NotFoundException('凭证不存在')
     const audit = (success: boolean, errorMsg?: string) =>
       this.auditVoucherLifecycle({
         action: '删除凭证',
         method: 'DELETE',
-        path: `/vouchers/${id}`,
+        path: '/vouchers/' + id,
         voucher,
         operator,
         success,
@@ -1216,44 +1660,56 @@ export class VouchersService {
       if (voucher.sourceType === VoucherSource.CLOSING && !options?.allowClosing) {
         throw new BadRequestException('结转凭证请通过「期末结转-取消结转」处理')
       }
-      if (voucher.status === VoucherStatus.POSTED) {
-        throw new BadRequestException('已入账凭证不可删除，请先取消记账并反审核')
+      // 现金银行单据的主凭证与资金主单据（fin_cash_flow）绑定：在凭证管理单独删草稿会让主单据 voucherId 悬空，
+      // 统一引导到「现金银行」删除/修改单据连带处理（业务插件内部已传 bypassPermissions: true 不受此限）。
+      if (voucher.sourceType === VoucherSource.CASH_BANK && !options?.bypassPermissions && voucher.status === VoucherStatus.DRAFT) {
+        throw new BadRequestException('该凭证由现金银行单据生成，请到「现金银行」模块删除或修改对应单据，凭证会随单据一并处理')
       }
-      if (voucher.status === VoucherStatus.APPROVED) {
-        throw new BadRequestException('已审核凭证不可删除，请先反审核')
+      if (!options?.bypassStatusCheck && voucher.status !== VoucherStatus.DRAFT) {
+        throw new BadRequestException('仅未审核（草稿）凭证可以删除；已入账凭证如需更正请使用红冲，已作废凭证请保留备查')
       }
       await this.assertPeriodOpen(voucher.period, Boolean(options?.allowClosing))
       await runVoucherGuards(voucher, 'remove')
       const fromStatus = voucher.status
       await this.dataSource.transaction(async (manager) => {
-        voucher.deletedBy = operator.id
-        await manager.save(Voucher, voucher)
+        const txVoucher = await manager.findOne(Voucher, { where: { id, companyId: requireCompanyId() } })
+        if (!txVoucher || txVoucher.deletedAt) throw new NotFoundException('凭证不存在或已删除')
+        if (!options?.bypassStatusCheck && txVoucher.status !== VoucherStatus.DRAFT) {
+          throw new BadRequestException('仅未审核（草稿）凭证可以删除，凭证状态已变更请刷新')
+        }
+        txVoucher.deletedBy = operator.id
+        await manager.save(Voucher, txVoucher)
         await manager.delete(VoucherEntryAux, { voucherId: id, companyId: requireCompanyId() })
         // softDelete 会同时写 deleted_at（@DeleteDateColumn），分录保留供追溯
         await manager.softDelete(Voucher, { id })
         // AU-04：软删与状态日志同事务
-        await this.writeStatusLog(manager, voucher, fromStatus, 'deleted', operator, '删除')
+        await this.writeStatusLog(manager, txVoucher, fromStatus, 'deleted', operator, '删除')
+        await runVoucherStatusChangedInTx(
+          txVoucher,
+          { action: 'removed', toStatus: 'deleted', operator, cascadeDeleteReceipts },
+          manager,
+        )
       })
-      // 联动清理由本凭证派生的「现金银行」单据（create 时 syncCashFlowIfBank 写入）。
-      // 不清理会留下指向已删凭证的孤儿流水，科目引用校验也会因此永远删不掉科目。
-      // CB-06：cash_bank 来源凭证的关联资金单据由 cash-bank 自身维护，不能随凭证删除。
+      // 联动清理派生「现金银行」流水；CB-06：cash_bank 来源主单据绝不随凭证删除
       if (voucher.sourceType !== VoucherSource.CASH_BANK) {
         await this.cashFlowRepo.delete({ voucherId: id } as any)
       }
-      // 联动解除逐笔勾对匹配并重置引用本凭证的银行流水行，避免留下悬挂关联
+      // 联动解除逐笔勾对匹配，仅重置非 BOOKED/SKIPPED 的引用流水行，避免主资金单据勾对悬挂
       await this.releaseReconcileMatchesForVoucher(id)
       const boundRows = await this.bankStmtRowRepo.find({ where: { voucherId: id } as any })
-      if (boundRows.length) {
-        for (const row of boundRows) {
+      const toReset = boundRows.filter(
+        (row) => row.status !== BankStmtStatus.BOOKED && row.status !== BankStmtStatus.SKIPPED && !row.cashFlowId,
+      )
+      if (toReset.length) {
+        for (const row of toReset) {
           row.status = BankStmtStatus.PENDING
           row.voucherId = null
-          row.cashFlowId = null
           row.matchInfo = '关联凭证已删除，重置为待确认'
         }
-        await this.bankStmtRowRepo.save(boundRows)
+        await this.bankStmtRowRepo.save(toReset)
       }
-      // 联动清理交由插件 provider：voice 释放票据，hr 回滚单据上的凭证引用（PL-01）
-      await runAfterVoucherRemoved(voucher)
+      // 联动清理交由插件 provider：voice 释放/删除关联票据，hr 回滚单据上的凭证引用（PL-01）
+      await runAfterVoucherRemoved(voucher, { cascadeDeleteReceipts, operator })
       await audit(true)
       return { message: '删除成功' }
     } catch (err) {
@@ -1290,80 +1746,118 @@ export class VouchersService {
     }
   }
 
-  /** 审核 */
-  async approve(id: string, operator: { id: string; nickname: string }): Promise<any> {
+  /**
+   * 审核（审核通过即自动过账入账）。
+   * options.evidenceWaiver 仅供内部受信调用方（语音收款结清确认入账）在凭证确无附件/关联票据时申请受控豁免，
+   * 不会通过 HTTP controller 暴露；豁免原因写入操作日志与凭证审核审计记录。
+   */
+  async approve(id: string, operator: VoucherOperator, options?: VoucherApproveOptions): Promise<any> {
+    await assertOperatorPermission(this.dataSource, operator, 'voucher:approve', '审核凭证')
     const voucher = await this.voucherRepo.findOne({ where: { id } })
     if (!voucher) throw new NotFoundException('凭证不存在')
     if (voucher.status === VoucherStatus.POSTED) {
-      throw new BadRequestException('该凭证已入账，无需重复审核；如需修改请先取消记账')
-    }
-    if (voucher.status === VoucherStatus.APPROVED) {
-      throw new BadRequestException('该凭证已审核，请使用记账操作入账')
+      throw new BadRequestException('该凭证已入账，无需重复审核；如需修改请先反审核')
     }
     if (voucher.status === VoucherStatus.CANCELLED) {
       throw new BadRequestException('已作废凭证不可审核')
     }
-    // 内控：制单人与审核人必须分离，除非账套显式开启「单人账套」
-    if (voucher.createdBy && voucher.createdBy === operator.id) {
-      const allowed = await this.allowSelfApproval()
-      if (!allowed) {
-        throw new BadRequestException(
-          '不能审核自己录入的凭证：请由他人审核；单人账套可在「设置-公司信息-账套模式」开启「允许制单人自审」',
-        )
-      }
+    if (voucher.status !== VoucherStatus.DRAFT && voucher.status !== VoucherStatus.APPROVED) {
+      throw new BadRequestException('当前凭证状态不可审核')
     }
+    const fromStatus = voucher.status
+
+    // 内控：制单人与审核人必须分离（历史 APPROVED 兼容分支同样校验，绝不因状态特殊而豁免）
+    await this.assertSelfApprovalAllowed(voucher.createdBy, operator.id)
     await this.assertPeriodOpen(voucher.period, voucher.sourceType === VoucherSource.CLOSING)
 
-    // 审核前再次校验借贷平衡，防止历史数据异常
+    // 审核前再次校验分录与借贷平衡，防止历史数据异常
     const entries = await this.entryRepo.find({ where: { voucherId: id } })
+    const isManualRedDraft = Boolean(voucher.isReversal && voucher.reversalOfId)
+    await this.assertWriteAllowed(voucher.contractId, entries, id, { isReversal: isManualRedDraft, voucherDate: voucher.voucherDate })
     if (entries.length < 2) throw new BadRequestException('凭证分录不足两条，不能审核')
     const totals = this.sumEntries(entries)
     if (totals.debit !== totals.credit) {
       throw new BadRequestException('借贷不平衡，不能审核')
     }
 
-    // VO-07：审核前要求已附单据（实际上传附件数 + 已关联票据数 > 0）。
-    // 白名单 voucher.approveZeroAttachmentWhitelist 存凭证字数组；空/未配置 = 所有凭证字都校验。
-    const whitelist = await this.resolveZeroAttachmentWhitelist()
-    if (!whitelist.has(voucher.word)) {
-      const evidence = await this.loadEvidenceCounts([id])
-      const counts = evidence.get(id) ?? { attachments: 0, receiptCount: 0 }
-      if (counts.attachments + counts.receiptCount === 0) {
-        throw new BadRequestException('凭证未附任何单据，请先上传附件或关联票据')
+    // VO-07：审核前要求已附单据（实际上传附件数 + 已关联票据数 > 0），白名单与红字冲销凭证除外
+    const waiver = options?.evidenceWaiver
+    let waiverReason = ''
+    if (waiver) {
+      waiverReason = String(waiver.reason ?? '').trim()
+      if (!waiverReason) throw new BadRequestException('证据豁免必须填写原因')
+      if (!this.isReceiptSettleEntries(entries)) {
+        throw new BadRequestException('证据豁免仅适用于收款结清凭证（借方为货币资金、贷方为非货币资金）')
       }
     }
+    const evidenceWaived = await this.assertVoucherEvidence(
+      id,
+      voucher.word,
+      voucher,
+      waiver ? { reason: waiverReason, source: waiver.source, auditId: waiver.auditId, operator } : undefined,
+    )
 
-    const fromStatus = voucher.status
-    const saved = await this.dataSource.transaction(async (manager) => {
-      voucher.status = VoucherStatus.APPROVED
-      voucher.approvedBy = operator.id
-      voucher.approvedByName = operator.nickname
-      voucher.approvedAt = new Date()
-      const savedVoucher = await manager.save(Voucher, voucher)
-      await this.writeStatusLog(manager, savedVoucher, fromStatus, VoucherStatus.APPROVED, operator)
-      return savedVoucher
+    const companyId = requireCompanyId()
+    const saved = await this.runWithVoucherTxRetry(async (manager) => {
+      const txVoucher = await manager.findOne(Voucher, { where: { id, companyId } })
+      if (!txVoucher) throw new NotFoundException('凭证不存在')
+      if (txVoucher.status !== VoucherStatus.DRAFT && txVoucher.status !== VoucherStatus.APPROVED) {
+        throw new BadRequestException('仅未审核（草稿）凭证可以执行审核，凭证状态已变更请刷新')
+      }
+      // 审核通过即自动入账：同一事务写审核/入账人信息、状态流转与派生资金流水；
+      // 历史 APPROVED 补齐入账时保留原审核人（避免覆盖审核历史），其余情况写当前审核人
+      return this.postOnApproveInTx(manager, txVoucher, txVoucher.status, companyId, operator, undefined, fromStatus === VoucherStatus.APPROVED)
     })
-    return this.toVo(saved)
+    await this.runLifecycleHooks(saved, 'approved')
+    await this.runLifecycleHooks(saved, 'posted')
+    await this.auditVoucherLifecycle({
+      action: '审核并自动入账',
+      method: 'POST',
+      path: `/vouchers/${id}/approve`,
+      voucher: saved,
+      operator,
+      success: true,
+      before: { status: fromStatus },
+      after: { status: VoucherStatus.POSTED },
+      ...(evidenceWaived
+        ? {
+            extra: {
+              evidenceWaiver: {
+                reason: waiverReason,
+                source: waiver?.source ?? null,
+                auditId: waiver?.auditId ?? null,
+              },
+            },
+          }
+        : {}),
+    })
+    const vo = this.toVo(saved)
+    if (evidenceWaived) (vo as any).evidenceWaived = true
+    return vo
   }
 
   /**
-   * 反审核（VO-04/AU-01：反审核必须留痕）。
+   * 反审核（VO-04/AU-01：反审核必须留痕；审核即入账后，反审核一步退回草稿）。
    *
-   * 关键约定：**不清空 approvedBy/approvedByName/approvedAt**。
-   * 审核人属于已发生的历史事实，清空会让「谁审核过这张凭证」永久丢失，
-   * 一旦有人审核后立刻反审核，账面上就看不出曾经审核过。
-   * 语义：approvedBy = 最近一次审核人；unapproved* = 最近一次反审核操作与原因。
-   * 是否「当前处于已审核」只看 status，不看 approvedBy 是否有值。
+   * 关键约定：
+   * 1. **不清空 approvedBy/approvedByName/approvedAt**——审核人属于已发生的历史事实；
+   *    仅清空 postedBy/postedByName/postedAt（当前入账标记随退出账簿一并撤销）。
+   * 2. 派生资金流水（非 cash_bank 来源）在同一事务内删除，凭证退出账簿即退出资金台账。
+   * 3. 语义：approvedBy = 最近一次审核人；unapproved* = 最近一次反审核操作与原因。
+   *    是否「当前已审核入账」只看 status === POSTED。
    */
   async unapprove(
     id: string,
-    operator: { id: string; nickname: string },
-    options?: { allowClosing?: boolean; reason?: string },
+    operator: VoucherOperator,
+    options?: { allowClosing?: boolean; reason?: string; bypassPermissions?: boolean },
   ): Promise<any> {
+    if (!options?.bypassPermissions) {
+      await assertOperatorPermission(this.dataSource, operator, 'voucher:unapprove', '反审核凭证')
+    }
     const voucher = await this.voucherRepo.findOne({ where: { id } })
     if (!voucher) throw new NotFoundException('凭证不存在')
     const reason = (options?.reason ?? '').trim() || null
-    const audit = (success: boolean, errorMsg?: string) =>
+    const audit = (success: boolean, errorMsg?: string, afterStatus?: string) =>
       this.auditVoucherLifecycle({
         action: '反审核凭证',
         method: 'POST',
@@ -1373,34 +1867,63 @@ export class VouchersService {
         reason,
         success,
         errorMsg,
+        before: { status: voucher.status, approvedBy: voucher.approvedBy, approvedByName: voucher.approvedByName },
+        after: afterStatus ? { status: afterStatus, reason } : undefined,
         extra: { approvedBy: voucher.approvedBy, approvedByName: voucher.approvedByName },
       })
     try {
       if (voucher.sourceType === VoucherSource.CLOSING && !options?.allowClosing) {
         throw new BadRequestException('结转凭证请通过「期末结转-取消结转」处理')
       }
-      if (voucher.status === VoucherStatus.POSTED) {
-        throw new BadRequestException('凭证已入账，请先取消记账后再反审核')
-      }
-      if (voucher.status !== VoucherStatus.APPROVED) {
-        throw new BadRequestException('仅已审核凭证可以反审核')
+      if (voucher.status !== VoucherStatus.POSTED && voucher.status !== VoucherStatus.APPROVED) {
+        throw new BadRequestException('仅已入账或已审核凭证可以反审核')
       }
       await this.assertPeriodOpen(voucher.period, Boolean(options?.allowClosing))
       await runVoucherGuards(voucher, 'unapprove')
       const fromStatus = voucher.status
-      const saved = await this.dataSource.transaction(async (manager) => {
-        voucher.status = VoucherStatus.DRAFT
-        // 保留 approvedBy/approvedByName/approvedAt，只补反审核痕迹
-        voucher.unapprovedBy = operator.id
-        voucher.unapprovedByName = operator.nickname
-        voucher.unapprovedAt = new Date()
-        voucher.unapproveReason = reason
-        const savedVoucher = await manager.save(Voucher, voucher)
+      const companyId = requireCompanyId()
+      const saved = await this.runWithVoucherTxRetry(async (manager) => {
+        const txVoucher = await manager.findOne(Voucher, { where: { id, companyId } })
+        if (!txVoucher) throw new NotFoundException('凭证不存在')
+        if (txVoucher.status !== VoucherStatus.POSTED && txVoucher.status !== VoucherStatus.APPROVED) {
+          throw new BadRequestException('仅已入账或已审核凭证可以反审核')
+        }
+        txVoucher.status = VoucherStatus.DRAFT
+        // 保留 approvedBy/approvedByName/approvedAt，清空当前入账人标记，只补反审核痕迹
+        txVoucher.postedBy = null
+        txVoucher.postedByName = null
+        txVoucher.postedAt = null
+        txVoucher.unapprovedBy = operator.id
+        txVoucher.unapprovedByName = operator.nickname
+        txVoucher.unapprovedAt = new Date()
+        txVoucher.unapproveReason = reason
+        const savedVoucher = await manager.save(Voucher, txVoucher)
         await this.writeStatusLog(manager, savedVoucher, fromStatus, VoucherStatus.DRAFT, operator, reason)
+        // 同事务清理派生资金流水；CB-06：cash_bank 主单据绝不删除
+        if (savedVoucher.sourceType !== VoucherSource.CASH_BANK) {
+          await this.purgeDerivedCashFlowsInTx(manager, id, companyId)
+        }
+        // 兼容历史写入过 row.voucherId 但未走勾对匹配的非 BOOKED 流水行：解除悬空引用
+        const orphanRows = await manager.find(BankStmtRow, { where: { voucherId: id } as any })
+        let orphanChanged = false
+        for (const row of orphanRows) {
+          if (row.status === BankStmtStatus.BOOKED || row.status === BankStmtStatus.SKIPPED) continue
+          if (!row.cashFlowId) {
+            row.voucherId = null
+            row.matchInfo = '关联凭证已反审核，恢复为待确认'
+            orphanChanged = true
+          }
+        }
+        if (orphanChanged) await manager.save(BankStmtRow, orphanRows)
+        await runVoucherStatusChangedInTx(savedVoucher, { action: 'unapproved', toStatus: VoucherStatus.DRAFT, operator }, manager)
         return savedVoucher
       })
       await this.releaseReconcileMatchesForVoucher(id)
-      await audit(true)
+      if (fromStatus === VoucherStatus.POSTED) {
+        await this.runLifecycleHooks(saved, 'unposted')
+      }
+      await this.runLifecycleHooks(saved, 'unapproved')
+      await audit(true, undefined, VoucherStatus.DRAFT)
       return this.toVo(saved)
     } catch (err) {
       // 被拦截的反审核尝试同样是审计线索（越权/重复操作排查）
@@ -1421,9 +1944,13 @@ export class VouchersService {
    */
   async cancel(
     id: string,
-    operator: { id: string; nickname: string },
+    operator: VoucherOperator,
     reason?: string,
+    options?: { bypassPermissions?: boolean },
   ): Promise<any> {
+    if (!options?.bypassPermissions) {
+      await assertOperatorPermission(this.dataSource, operator, 'voucher:cancel', '作废凭证')
+    }
     const voucher = await this.voucherRepo.findOne({ where: { id } })
     if (!voucher) throw new NotFoundException('凭证不存在')
     const trimmed = (reason ?? '').trim()
@@ -1448,7 +1975,7 @@ export class VouchersService {
         throw new BadRequestException('该凭证已作废')
       }
       if (voucher.status === VoucherStatus.POSTED) {
-        throw new BadRequestException('已入账凭证不可作废，请先取消记账并反审核，或使用红冲')
+        throw new BadRequestException('已入账凭证不可作废，如需更正请使用红冲')
       }
       if (voucher.status !== VoucherStatus.DRAFT) {
         throw new BadRequestException('仅草稿凭证可以作废；已审核凭证请使用红冲')
@@ -1465,8 +1992,10 @@ export class VouchersService {
         voucher.cancelledAt = new Date()
         const savedVoucher = await manager.save(Voucher, voucher)
         await this.writeStatusLog(manager, savedVoucher, fromStatus, VoucherStatus.CANCELLED, operator, trimmed)
+        await runVoucherStatusChangedInTx(savedVoucher, { action: 'cancelled', toStatus: VoucherStatus.CANCELLED, operator }, manager)
         return savedVoucher
       })
+      await this.runLifecycleHooks(saved, 'unapproved')
       await audit(true)
       return this.toVo(saved)
     } catch (err) {
@@ -1489,24 +2018,32 @@ export class VouchersService {
       sourceType: VoucherSource
       sourceId: string
       autoApprove?: boolean
+      contractId?: string | null
     },
-    operator: { id: string; nickname: string },
+    operator: VoucherOperator,
     manager?: EntityManager,
   ): Promise<Voucher> {
     // VO-16：系统单据必须带真实来源单据 ID（非空），杜绝空串事后回填
     if (!params.sourceId || !String(params.sourceId).trim()) {
       throw new BadRequestException('来源单据ID不能为空')
     }
+    // 自审与权限铁律：无 voucher:approve 权限（如出纳/记账员伪造 autoApprove 参数）一律产草稿；
+    // 账套关闭「允许制单人自审」时，系统单据创建者=审核人违反 SoD，同样自动降级为草稿交他人审核。
+    const effectiveAutoApprove =
+      params.autoApprove && (await this.operatorHasPermission(operator, 'voucher:approve'))
+        ? await this.allowSelfApproval()
+        : false
     return this.create(
       {
         word: params.word,
         voucherDate: params.voucherDate,
         entries: params.entries,
         remark: params.remark,
+        contractId: params.contractId ?? undefined,
       },
       operator,
-      // 系统生成的凭证一律进待审队列，由人确认后才算入账
-      params.autoApprove ?? false,
+      // 系统生成凭证默认进草稿待审队列（由人审核后自动入账）；仅明确传 autoApprove=true 的系统模块直接审核入账
+      effectiveAutoApprove,
       { type: params.sourceType, id: params.sourceId },
       manager,
     ) as Promise<any>
@@ -1911,7 +2448,7 @@ export class VouchersService {
     voucher: Voucher,
     entries: Array<Pick<NormalizedEntry, 'summary' | 'accountId' | 'accountCode' | 'accountName' | 'partnerId' | 'departmentId' | 'projectId' | 'debit' | 'credit' | 'isBank' | 'isCash'>>,
     companyId: string,
-    operator: { id: string; nickname: string },
+    operator: VoucherOperator,
     manager: EntityManager,
   ): Promise<void> {
     const bankEntries = entries.filter((e) => e.isBank || e.isCash)
@@ -1943,6 +2480,7 @@ export class VouchersService {
           partnerId: creditEntry.partnerId,
           departmentId: creditEntry.departmentId,
           projectId: creditEntry.projectId,
+          contractId: voucher.contractId ?? null,
           amount,
           summary: creditEntry.summary || voucher.remark || '内部转账',
           voucherId: voucher.id,
@@ -1967,6 +2505,7 @@ export class VouchersService {
           partnerId: debitEntry.partnerId,
           departmentId: debitEntry.departmentId,
           projectId: debitEntry.projectId,
+          contractId: voucher.contractId ?? null,
           amount,
           summary: debitEntry.summary || voucher.remark || '内部转账',
           voucherId: voucher.id,
@@ -2023,7 +2562,8 @@ export class VouchersService {
       toAccountId: null,
       partnerId: counter.partnerId,
       departmentId: counter.departmentId,
-      projectId: counter.projectId,
+      projectId: bankEntry.projectId ?? counter?.projectId ?? null,
+      contractId: voucher.contractId ?? null,
       amount: fromCents(toCents(amount)),
       summary: cashSummary,
       voucherId: voucher.id,
@@ -2062,10 +2602,12 @@ export class VouchersService {
   async uploadAttachment(
     voucherId: string,
     file: { originalname?: string; mimetype?: string; size?: number; buffer?: Buffer },
-    operator: { id: string; nickname: string },
+    operator: VoucherOperator,
+    options?: { allowCreateOnly?: boolean },
   ): Promise<any> {
     const voucher = await this.voucherRepo.findOne({ where: { id: voucherId } })
     if (!voucher) throw new NotFoundException('凭证不存在')
+    await this.assertEvidenceEditable(voucher, operator, { allowCreateOnly: options?.allowCreateOnly ?? true })
     if (!file?.buffer || !file.buffer.length) throw new BadRequestException('请选择要上传的附件文件')
     const companyId = requireCompanyId()
     const fileName = path.basename(recoverFilename(file.originalname || 'attachment.bin') || 'attachment.bin').slice(0, 200)
@@ -2148,7 +2690,7 @@ export class VouchersService {
   }
 
   /** AU-10：全量校验凭证附件磁盘文件 sha256 与登记哈希，返回报告并记录异常告警 */
-  async verifyAttachments(operator?: { id?: string; nickname?: string }): Promise<any> {
+  async verifyAttachments(operator?: VoucherOperator): Promise<any> {
     const scope = await this.visibleDeptIds()
     const attachments = await this.attachmentRepo.find({ order: { uploadedAt: 'DESC' } })
     let list = attachments
@@ -2233,9 +2775,10 @@ export class VouchersService {
   }
 
   /** 移除附件（记录 + 文件） */
-  async unlinkAttachment(voucherId: string, attachmentId: string): Promise<any> {
+  async unlinkAttachment(voucherId: string, attachmentId: string, operator?: VoucherOperator): Promise<any> {
     const voucher = await this.voucherRepo.findOne({ where: { id: voucherId } })
     if (!voucher) throw new NotFoundException('凭证不存在')
+    await this.assertEvidenceEditable(voucher, operator, { allowCreateOnly: true })
     const att = await this.attachmentRepo.findOne({ where: { id: attachmentId, voucherId } })
     if (!att) throw new NotFoundException('附件不存在')
     await this.attachmentRepo.delete({ id: att.id, voucherId })
@@ -2246,9 +2789,18 @@ export class VouchersService {
   }
 
   /** 关联已有票据（同一凭证同一票据只能关联一次） */
-  async attachReceipt(voucherId: string, receiptId: string, relationType: string | undefined): Promise<any> {
+  async attachReceipt(
+    voucherId: string,
+    receiptId: string,
+    relationType: string | undefined,
+    operator?: VoucherOperator,
+  ): Promise<any> {
     const voucher = await this.voucherRepo.findOne({ where: { id: voucherId } })
     if (!voucher) throw new NotFoundException('凭证不存在')
+    if (voucher.status !== VoucherStatus.DRAFT) {
+      throw new BadRequestException('仅未审核（草稿）凭证可关联票据')
+    }
+    if (operator) await this.assertEvidenceEditable(voucher, operator, { allowCreateOnly: true })
     const provider = findVoucherProvider('attachReceipt')
     if (!provider?.attachReceipt) {
       throw new BadRequestException('票据关联能力未启用，请安装并启用提供票据关联的插件')
@@ -2257,9 +2809,13 @@ export class VouchersService {
     return { receiptId, receiptCount: await this.voucherReceiptRepo.count({ where: { voucherId } }) }
   }
 
-  async detachReceipt(voucherId: string, receiptId: string): Promise<any> {
+  async detachReceipt(voucherId: string, receiptId: string, operator?: VoucherOperator): Promise<any> {
     const voucher = await this.voucherRepo.findOne({ where: { id: voucherId } })
     if (!voucher) throw new NotFoundException('凭证不存在')
+    if (voucher.status !== VoucherStatus.DRAFT) {
+      throw new BadRequestException('仅未审核（草稿）凭证可调整票据关联')
+    }
+    if (operator) await this.assertEvidenceEditable(voucher, operator, { allowCreateOnly: true })
     const provider = findVoucherProvider('detachReceipt')
     if (!provider?.detachReceipt) {
       throw new BadRequestException('票据关联能力未启用，请安装并启用提供票据关联的插件')
@@ -2278,118 +2834,30 @@ export class VouchersService {
     return provider.listReceiptLinks(voucher)
   }
 
-  // ==================== VO-09 记账 / 取消记账 ====================
+  // ==================== VO-09 记账 / 取消记账（兼容保留，前端已改为审核即自动入账） ====================
 
-  /** VO-09：把「已审核待记账(APPROVED)」凭证过账为 POSTED，并同步资金单据 */
-  async post(id: string, operator: { id: string; nickname: string }, options?: { allowClosing?: boolean }): Promise<any> {
-    const voucher = await this.voucherRepo.findOne({ where: { id } })
-    if (!voucher) throw new NotFoundException('凭证不存在')
-    const audit = (success: boolean, errorMsg?: string) =>
-      this.auditVoucherLifecycle({
-        action: '记账',
-        method: 'POST',
-        path: '/vouchers/' + id + '/post',
-        voucher,
-        operator,
-        success,
-        errorMsg,
-        extra: { operatorId: operator.id, operatorName: operator.nickname },
-      })
-    try {
-      if (voucher.status === VoucherStatus.POSTED) throw new BadRequestException('该凭证已入账，无需重复记账')
-      if (voucher.status === VoucherStatus.CANCELLED) throw new BadRequestException('已作废凭证不可记账')
-      if (voucher.status !== VoucherStatus.APPROVED) throw new BadRequestException('仅已审核凭证可以记账')
-      await this.assertPeriodOpen(voucher.period, Boolean(options?.allowClosing))
-      const entries = await this.entryRepo.find({ where: { voucherId: id } })
-      if (entries.length < 2) throw new BadRequestException('凭证分录不足两条，不能记账')
-      const totals = this.sumEntries(entries)
-      if (totals.debit !== totals.credit) throw new BadRequestException('借贷不平衡，不能记账')
-      const result = await this.dataSource.transaction(async (manager) => {
-        const companyId = requireCompanyId()
-        const txVoucher = await manager.findOne(Voucher, { where: { id, companyId } })
-        if (!txVoucher) throw new NotFoundException('凭证不存在')
-        if (txVoucher.status !== VoucherStatus.APPROVED) throw new BadRequestException('仅已审核凭证可以记账')
-        txVoucher.status = VoucherStatus.POSTED
-        txVoucher.postedBy = operator.id
-        txVoucher.postedByName = operator.nickname
-        txVoucher.postedAt = new Date()
-        const saved = await manager.save(Voucher, txVoucher)
-        await this.writeStatusLog(manager, saved, VoucherStatus.APPROVED, VoucherStatus.POSTED, operator)
-        // D4：过账时清理任何历史残留资金流水，再按当前分录重建；
-        // CB-06：cash_bank 来源凭证的资金单据是主单据，不能删除，否则过账后单据消失。
-        if (txVoucher.sourceType !== VoucherSource.CASH_BANK) {
-          await manager.delete(CashFlow, { voucherId: id, companyId })
-        }
-        if (txVoucher.sourceType !== VoucherSource.CASH_BANK && !txVoucher.isReversal) {
-          const accountIds = Array.from(new Set(entries.map((e) => e.accountId)))
-          const accounts = accountIds.length
-            ? await manager.find(Account, { where: { id: In(accountIds), companyId } })
-            : []
-          const flags = new Map(accounts.map((a) => [a.id, a]))
-          const fluxEntries = entries.map((e) => {
-            const a = flags.get(e.accountId)
-            return { ...e, isBank: Boolean(a?.isBank), isCash: Boolean(a?.isCash) }
-          })
-          await this.syncCashFlowIfBank(saved, fluxEntries, companyId, operator, manager)
-        }
-        return saved
-      })
-      await audit(true)
-      return this.findOne(result.id)
-    } catch (err) {
-      await audit(false, (err as Error).message)
-      throw err
+  /**
+   * 兼容接口：把「已审核(APPROVED)」凭证过账为 POSTED，并同步资金单据。
+   * 新流程审核已直接落 POSTED，前端不再调用本接口；保留供远程市场旧版插件调用。
+   */
+  async post(id: string, operator: VoucherOperator, options?: { allowClosing?: boolean }): Promise<any> {
+    if (!options?.allowClosing) {
+      await assertOperatorPermission(this.dataSource, operator, 'voucher:approve', '记账')
     }
+    // 审核即自动入账：兼容旧插件的「记账」直接走标准审核入账流程（含自审、附件、平衡、守卫、勾对与状态回调）
+    return this.approve(id, operator)
   }
 
-  /** VO-09：取消记账（POSTED → APPROVED），删除本凭证资金流水；D2 后续期间已有 POSTED/APPROVED 时拒绝 */
-  async unpost(id: string, operator: { id: string; nickname: string }, options?: { allowClosing?: boolean }): Promise<any> {
-    const voucher = await this.voucherRepo.findOne({ where: { id } })
-    if (!voucher) throw new NotFoundException('凭证不存在')
-    const audit = (success: boolean, errorMsg?: string) =>
-      this.auditVoucherLifecycle({
-        action: '取消记账',
-        method: 'POST',
-        path: '/vouchers/' + id + '/unpost',
-        voucher,
-        operator,
-        success,
-        errorMsg,
-        extra: { operatorId: operator.id, operatorName: operator.nickname },
-      })
-    try {
-      if (voucher.status !== VoucherStatus.POSTED) throw new BadRequestException('仅已入账凭证可以取消记账')
-      if (!options?.allowClosing) await this.assertPeriodOpen(voucher.period)
-      const companyId = requireCompanyId()
-      const later = await this.voucherRepo.count({
-        where: { period: MoreThan(voucher.period), status: In([VoucherStatus.POSTED, VoucherStatus.APPROVED]) },
-      })
-      if (later > 0) throw new BadRequestException('请先取消后续期间的记账再操作')
-      await this.dataSource.transaction(async (manager) => {
-        const txVoucher = await manager.findOne(Voucher, { where: { id, companyId } })
-        if (!txVoucher) throw new NotFoundException('凭证不存在')
-        if (txVoucher.status !== VoucherStatus.POSTED) throw new BadRequestException('仅已入账凭证可以取消记账')
-        txVoucher.status = VoucherStatus.APPROVED
-        txVoucher.postedBy = null
-        txVoucher.postedByName = null
-        txVoucher.postedAt = null
-        const savedVoucher = await manager.save(Voucher, txVoucher)
-        await this.writeStatusLog(manager, savedVoucher, VoucherStatus.POSTED, VoucherStatus.APPROVED, operator)
-        // CB-06：cash_bank 来源凭证的资金单据是主单据，取消记账不得删除。
-        if (txVoucher.sourceType !== VoucherSource.CASH_BANK) {
-          await manager.delete(CashFlow, { voucherId: id, companyId })
-        }
-      })
-      await audit(true)
-      return this.findOne(id)
-    } catch (err) {
-      await audit(false, (err as Error).message)
-      throw err
-    }
+  /** VO-09：取消记账兼容入口——统一委托反审核（POSTED → DRAFT），不再产生停留在 APPROVED 的中间态 */
+  async unpost(id: string, operator: VoucherOperator, options?: { allowClosing?: boolean }): Promise<any> {
+    return this.unapprove(id, operator, {
+      allowClosing: options?.allowClosing,
+      reason: '兼容接口取消记账（一步退回未审核草稿）',
+    })
   }
 
   /** 批量记账：逐张处理，不整体回滚，返回成功与失败明细 */
-  async batchPost(ids: string[], operator: { id: string; nickname: string }): Promise<any> {
+  async batchPost(ids: string[], operator: VoucherOperator): Promise<any> {
     const ok: Array<{ id: string; no: string }> = []
     const failed: Array<{ id: string; no: string; message: string }> = []
     for (const id of ids) {
@@ -2417,7 +2885,7 @@ export class VouchersService {
   }
 
   /** 批量取消记账：逐张处理，不整体回滚 */
-  async batchUnpost(ids: string[], operator: { id: string; nickname: string }): Promise<any> {
+  async batchUnpost(ids: string[], operator: VoucherOperator): Promise<any> {
     const ok: Array<{ id: string; no: string }> = []
     const failed: Array<{ id: string; no: string; message: string }> = []
     for (const id of ids) {
@@ -2474,7 +2942,7 @@ export class VouchersService {
   }
 
   /** 批量审核：逐张复用 approve（自审限制/期间/附件/借贷/状态校验），部分失败不影响成功项 */
-  async batchApprove(ids: string[], operator: { id: string; nickname: string }): Promise<any> {
+  async batchApprove(ids: string[], operator: VoucherOperator): Promise<any> {
     const ok: Array<{ id: string; no: string }> = []
     const failed: Array<{ id: string; no: string; message: string }> = []
     for (const id of ids) {
@@ -2507,7 +2975,7 @@ export class VouchersService {
     const statusText: Record<string, string> = {
       [VoucherStatus.DRAFT]: '草稿',
       [VoucherStatus.APPROVED]: '已审核',
-      [VoucherStatus.POSTED]: '已记账',
+      [VoucherStatus.POSTED]: '已入账',
       [VoucherStatus.CANCELLED]: '已作废',
     }
     const rows: any[][] = [
@@ -2549,7 +3017,7 @@ export class VouchersService {
   /** VO-15：打印数据（完整凭证 + 分录 + 借贷合计 + 人员/备注；上限 200 张），前端据此排版打印；AU-07 写入打印日志 */
   async printData(
     sel: ExportVouchersDto,
-    operator?: { id?: string; nickname?: string },
+    operator?: VoucherOperator,
     template?: string,
   ): Promise<{ list: any[]; total: number; printedAt: string; template: string; printCount: number }> {
     const list = await this.loadVouchersForSelection(sel, 200, '打印')
@@ -2570,7 +3038,7 @@ export class VouchersService {
     const statusText: Record<string, string> = {
       [VoucherStatus.DRAFT]: '草稿',
       [VoucherStatus.APPROVED]: '已审核',
-      [VoucherStatus.POSTED]: '已记账',
+      [VoucherStatus.POSTED]: '已入账',
       [VoucherStatus.CANCELLED]: '已作废',
     }
     return {
@@ -2602,7 +3070,7 @@ export class VouchersService {
   /** GAP-10：服务端 PDF 凭证打印（复用打印数据与 AU-07 打印日志，共用 PDF 排版引擎） */
   async printPdf(
     sel: ExportVouchersDto,
-    operator?: { id?: string; nickname?: string },
+    operator?: VoucherOperator,
     template?: string,
   ): Promise<{ buffer: Buffer; filename: string }> {
     const data = await this.printData(sel, operator, template || 'pdf')
@@ -2949,6 +3417,7 @@ export class VouchersService {
       remark: voucher.remark,
       sourceType: voucher.sourceType,
       sourceId: voucher.sourceId,
+      contractId: voucher.contractId ?? null,
       createdBy: voucher.createdBy,
       createdByName: voucher.createdByName,
       approvedBy: voucher.approvedBy,

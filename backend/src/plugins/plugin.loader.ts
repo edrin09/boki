@@ -9,7 +9,8 @@ import {
   readJson,
   resolveBackendRoot,
 } from './plugin.paths'
-import { readState } from './plugin.state'
+import { readState, writeState } from './plugin.state'
+import { listRetiredPluginMap } from './plugin.replacement'
 import { isValidRange, parseSemVer, satisfiesRange } from './plugin.semver'
 import type {
   LoadedPlugin,
@@ -454,6 +455,57 @@ export function loadPluginRuntime(): PluginRuntime {
         continue
       }
       candidates.set(id, { id, dir, manifest })
+    }
+  }
+
+  // 插件替代（退役）处理：必须在任何 requireEntry、依赖拓扑排序与硬依赖检查之前完成。
+  // 判定统一走 listRetiredPluginMap(installedRoot)（与 service 层同源，扫磁盘 manifest，
+  // 即使替代者自身在 state.json 中为停用、或替代者清单有其它非关键校验告警，只要包在磁盘即抑制旧插件），
+  // 防止旧插件实体（如 Contract）与新插件实体双类冲突。
+  const retiredMap = listRetiredPluginMap(installedRoot)
+  if (retiredMap.size) {
+    let stateChanged = false
+    for (const [retiredId, info] of retiredMap) {
+      const existing = state.plugins[retiredId]
+      const disabledReason =
+        existing?.disabledReason ||
+        (retiredId === 'contracts'
+          ? '合同管理已并入项目管理插件，历史数据保留'
+          : `已并入「${info.replacedBy}」插件，历史数据保留`)
+      if (
+        !existing ||
+        existing.enabled !== false ||
+        existing.replacedBy !== info.replacedBy ||
+        existing.disabledReason !== disabledReason
+      ) {
+        state.plugins[retiredId] = {
+          version: existing?.version ?? '0.0.0',
+          installedAt: existing?.installedAt ?? new Date().toISOString(),
+          ...existing,
+          enabled: false,
+          replacedBy: info.replacedBy,
+          disabledReason,
+        }
+        stateChanged = true
+      }
+      // 从候选集合彻底移除：后续 activeIds、停用/启用 requireEntry、loadedEntries、
+      // entities、pluginMigrations、modules、plugins 均不会再触达该插件。
+      candidates.delete(retiredId)
+      invalidIds.delete(retiredId)
+      logger.log(
+        `插件 ${retiredId} 已并入 ${info.replacedBy}@${info.version}，自动停用并跳过旧插件包加载，历史数据保留`,
+      )
+    }
+    // 清掉候选扫描阶段可能已为被替代插件记录的清单错误，避免前端/启动日志误报
+    for (let i = errors.length - 1; i >= 0; i--) {
+      if (retiredMap.has(errors[i].id)) errors.splice(i, 1)
+    }
+    if (stateChanged) {
+      try {
+        writeState(state)
+      } catch (err) {
+        logger.warn(`更新插件退役状态到 state.json 失败：${(err as Error).message}`)
+      }
     }
   }
 

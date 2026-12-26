@@ -26,7 +26,7 @@ import { VouchersService } from '../vouchers/vouchers.service'
 import { InitialBalanceService } from '../initial-balance/initial-balance.service'
 import { PeriodService } from '../period/period.service'
 import { SystemService } from '../system/system.service'
-import { AuxValueService, AuxMap } from '../aux/aux-value.service'
+import { AuxValueService, AuxMap } from '../auxiliary/aux-value.service'
 import type { Operator } from '../../common/types/operator'
 import type { VoucherEntryDto } from '../vouchers/dto/voucher.dto'
 import type { ClosingExecuteDto, ClosingQueryDto, ClosingRollbackDto } from './dto/closing.dto'
@@ -277,7 +277,7 @@ export class ClosingService {
       where: { period, status: VoucherStatus.APPROVED },
     })
     if (pendingPostCount > 0) {
-      throw new BadRequestException(`还有 ${pendingPostCount} 张已审核未入账凭证，请先记账`)
+      throw new BadRequestException(`还有 ${pendingPostCount} 张已审核未入账凭证（历史状态），请逐张执行「审核」完成入账或「反审核」退回草稿`)
     }
 
     // 强制按月顺序结转：以前期间若还有未结转的损益余额，必须先结转以前期间
@@ -414,16 +414,15 @@ export class ClosingService {
     // 若先删凭证后回收失败，凭证已没了，重试会 404「本期尚未结转」，次年残留期初无法再回收。
     const reclaimed = await this.reclaimCarriedForward(period)
     for (const voucher of existingList.sort((a, b) => b.voucherNo - a.voucherNo)) {
-      if (voucher.status === VoucherStatus.POSTED) {
-        await this.vouchersService.unpost(voucher.id, operator, { allowClosing: true })
-      }
+      // 反审核已支持从 POSTED 一步退回 DRAFT（同步清理派生资金流水），无需先 unpost 触发后续期间拦截
       if (voucher.status === VoucherStatus.POSTED || voucher.status === VoucherStatus.APPROVED) {
         await this.vouchersService.unapprove(voucher.id, operator, {
           allowClosing: true,
+          bypassPermissions: true,
           reason,
         })
       }
-      await this.vouchersService.remove(voucher.id, operator, { allowClosing: true })
+      await this.vouchersService.remove(voucher.id, operator, { allowClosing: true, bypassStatusCheck: true, bypassPermissions: true })
     }
     // 反结账是破坏性操作，必须留痕（谁、什么原因、删了哪几张凭证）
     await this.systemService.record({

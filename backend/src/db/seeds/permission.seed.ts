@@ -740,10 +740,10 @@ export const PERMISSION_SEED: SeedPermissionNode[] = [
       },
       {
         code: 'contracts',
-        name: '合同管理',
+        name: '合同明细',
         module: 'contracts',
         type: PermissionType.MENU,
-        path: '/contracts',
+        path: '/settings/projects',
         sort: 9,
       },
       {

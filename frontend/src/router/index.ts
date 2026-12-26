@@ -8,6 +8,13 @@ import {
   resetPluginRuntime,
 } from '@/plugins/runtime'
 
+declare module 'vue-router' {
+  interface RouteMeta {
+    /** 访问所需权限码；数组表示满足任一即可（OR） */
+    permission?: string | string[]
+  }
+}
+
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes: [...constantRoutes] as RouteRecordRaw[],
@@ -20,11 +27,18 @@ let businessMounted = false
 /** 动态挂载的路由卸载函数 */
 let removeRouteFns: Array<() => void> = []
 
+/** 权限匹配：未设置或空数组放行；数组按 OR（满足任一即可）匹配 */
+function hasAnyPermission(permissions: string[], required?: string | string[] | null): boolean {
+  if (required == null || (Array.isArray(required) && required.length === 0)) return true
+  const list = Array.isArray(required) ? required : [required]
+  return list.some((p) => permissions.includes(p))
+}
+
 /** 按当前用户权限过滤业务路由 */
 function filterRoutes(routes: RouteRecordRaw[], permissions: string[]): RouteRecordRaw[] {
   const result: RouteRecordRaw[] = []
   for (const route of routes) {
-    const meta = route.meta as { permission?: string; title?: string } | undefined
+    const meta = route.meta as { permission?: string | string[]; title?: string } | undefined
     const required = meta?.permission
 
     const cloned: RouteRecordRaw = { ...route }
@@ -42,7 +56,7 @@ function filterRoutes(routes: RouteRecordRaw[], permissions: string[]): RouteRec
       continue
     }
 
-    if (required && !permissions.includes(required)) continue
+    if (!hasAnyPermission(permissions, required)) continue
     result.push(cloned)
   }
   return result
@@ -171,9 +185,9 @@ router.beforeEach(async (to, _from, next) => {
     return next(firstAccessiblePath(profile?.permissions ?? []))
   }
 
-  // 权限校验
-  const required = to.meta?.permission as string | undefined
-  if (required && !userStore.hasPermission(required)) {
+  // 权限校验（支持数组 OR 语义，与菜单/路由过滤保持一致）
+  const required = to.meta?.permission
+  if (!hasAnyPermission(userStore.profile?.permissions ?? [], required)) {
     return next('/403')
   }
 

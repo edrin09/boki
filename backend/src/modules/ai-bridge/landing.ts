@@ -62,6 +62,38 @@ export function assertDraftOnly(result: unknown, actionId = ''): void {
   }
 }
 
+/**
+ * `landing: 'confirm'` 专用闸门：
+ * 该落点本身要求「先出摘要卡片/播报 → 用户确认 → 带令牌执行」，状态推进是预期结果，
+ * 因此不再按状态字符串拦截；但仍禁止适配器夹带 `autoApprove: true` / `autoAudit: true`
+ * 之类跳过内部审批链的隐式直通参数。
+ */
+export function assertConfirmedOnly(result: unknown, actionId = ''): void {
+  const hit = scanAutoFlags(result, 0)
+  if (hit) {
+    throw new DraftGateViolation(
+      `动作「${actionId || '未知'}」返回中夹带了 ${hit}，confirm 落点禁止隐式自动审批参数`,
+    )
+  }
+}
+
+function scanAutoFlags(value: unknown, depth: number): string | null {
+  if (depth > 5 || value === null || value === undefined || typeof value !== 'object') return null
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = scanAutoFlags(item, depth + 1)
+      if (hit) return hit
+    }
+    return null
+  }
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if ((key === 'autoApprove' || key === 'autoAudit') && raw === true) return key
+    const hit = scanAutoFlags(raw, depth + 1)
+    if (hit) return hit
+  }
+  return null
+}
+
 function scan(value: unknown, depth: number): { key: string; value: string } | null {
   if (depth > 5 || value === null || value === undefined) return null
   if (Array.isArray(value)) {

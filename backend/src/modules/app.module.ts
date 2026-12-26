@@ -38,7 +38,7 @@ import { DataScopeModule } from '../common/company/data-scope.module'
 import { CompanyScopeInterceptor } from '../common/company/company-scope.interceptor'
 import { PluginsModule } from '../plugins/plugins.module'
 import { VaultModule } from '../vault/vault.module'
-import { AuxModule } from './aux/aux.module'
+import { AuxModule } from './auxiliary/auxiliary.module'
 
 /** 内核模块（迁移完成后只保留记账底座与系统管理） */
 const CORE_MODULES = [

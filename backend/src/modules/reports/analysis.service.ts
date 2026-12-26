@@ -19,7 +19,7 @@ import {
   periodToYear,
 } from '../../common/utils/date.util'
 import { BooksService } from '../books/books.service'
-import { AuxValueService } from '../aux/aux-value.service'
+import { AuxValueService } from '../auxiliary/aux-value.service'
 import { ReportItemMap } from '../../entities/report-item-map.entity'
 import {
   CASH_FLOW_CATEGORY_KEYS,
@@ -697,10 +697,10 @@ export class AnalysisService {
       .createQueryBuilder('v')
       .where('v.period >= :startPeriod AND v.period <= :endPeriod', { startPeriod, endPeriod })
     if (!includeUnapproved) {
-      voucherQb.andWhere('v.status = :status', { status: VoucherStatus.APPROVED })
+      voucherQb.andWhere('v.status = :status', { status: VoucherStatus.POSTED })
     } else {
       voucherQb.andWhere('v.status IN (:...statuses)', {
-        statuses: [VoucherStatus.APPROVED, VoucherStatus.DRAFT],
+        statuses: [VoucherStatus.POSTED, VoucherStatus.APPROVED, VoucherStatus.DRAFT],
       })
     }
     const vouchers = await voucherQb.orderBy('v.voucherDate', 'ASC').addOrderBy('v.voucherNo', 'ASC').getMany()
@@ -1129,7 +1129,7 @@ export class AnalysisService {
     }
   }
 
-  /** 近 N 个月收入/支出序列（已审核、排除结转凭证） */
+  /** 近 N 个月收入/支出序列（已入账、排除结转凭证） */
   private async trendSeries(
     startPeriod: number,
     endPeriod: number,
@@ -1138,7 +1138,7 @@ export class AnalysisService {
       .createQueryBuilder('v')
       .select(['v.id', 'v.period'])
       .where('v.period >= :startPeriod AND v.period <= :endPeriod', { startPeriod, endPeriod })
-      .andWhere('v.status = :status', { status: VoucherStatus.APPROVED })
+      .andWhere('v.status = :status', { status: VoucherStatus.POSTED })
       .andWhere('v.sourceType != :closing', { closing: VoucherSource.CLOSING })
       .getMany()
     const series = new Map<number, { incomeCents: number; expenseCents: number }>()

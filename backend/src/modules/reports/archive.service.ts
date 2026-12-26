@@ -19,7 +19,7 @@ import { ReportArchive } from '../../entities/report-archive.entity'
 import { PeriodStatus } from '../../common/enums'
 import { ReportPrintService } from './report-print.service'
 import { BusinessPdfService } from '../../common/pdf/business-pdf.service'
-import { AuxValueService } from '../aux/aux-value.service'
+import { AuxValueService } from '../auxiliary/aux-value.service'
 
 export interface ArchiveFileEntry {
   path: string

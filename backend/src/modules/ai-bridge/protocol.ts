@@ -14,8 +14,10 @@ export type ResolveKind =
   | 'partner'
   | 'employee'
   | 'department'
+  | 'project'
   | 'bankAccount'
   | 'voucher'
+  | 'contract'
 
 export type ParamType = 'number' | 'string' | 'date' | 'enum'
 
@@ -39,16 +41,20 @@ export interface ParamSpec {
 /**
  * 动作落点（安全模型核心，见方案 §4）。
  *
- * 只允许三种，**没有 `direct`**：
+ * 只允许四种，**没有 `direct`**：
  * - `draft`   生成业务草稿（凭证 / 单据 / 工资单），人工审核后才生效；
  * - `list`    只生成待办清单，状态推进由用户逐条点击完成；
  * - `archive` 档案类（员工 / 客户 / 供应商）：无草稿态、无资金影响，
- *             以「确认卡片 + 审计留痕 + 可改可停用」等价替代（方案 §4.3）。
+ *             以「确认卡片 + 审计留痕 + 可改可停用」等价替代（方案 §4.3）；
+ * - `confirm` 明确需要用户二次确认的状态推进/资金/期末动作（审核、过账、红冲、
+ *             收付款、工资发放、结账等）：必须展示/播报摘要并经用户显式确认
+ *             （令牌 + confirmed=true + 权限校验 + 审计留痕）后才执行，
+ *             且适配器仍须复用业务 service 自身的权限/状态机/期间锁/银行余额校验。
  */
-export type AiLanding = 'draft' | 'list' | 'archive'
+export type AiLanding = 'draft' | 'list' | 'archive' | 'confirm'
 
 /** landing 白名单：注册期校验用，故意不提供 direct */
-export const AI_LANDINGS: readonly AiLanding[] = ['draft', 'list', 'archive'] as const
+export const AI_LANDINGS: readonly AiLanding[] = ['draft', 'list', 'archive', 'confirm'] as const
 
 /** 动作分组：用于召回时按域过滤（W4） */
 export type AiActionGroup = 'bookkeeping' | 'hr' | 'fund' | 'doc' | 'query'
@@ -87,6 +93,8 @@ export type PreviewFieldKind =
   | 'department'
   | 'project'
   | 'employee'
+  /** 合同：候选来自 field.options（项目下合同列表） */
+  | 'contract'
   /** 枚举：候选来自 field.options（如结算方式 现金/银行） */
   | 'enum'
 
@@ -163,7 +171,7 @@ export interface PlanResult {
   planId: string
   action: string
   title: string
-  /** 落点：draft 草稿 / list 待办清单 / archive 档案；前端据此标「草稿」等标识 */
+  /** 落点：draft 草稿 / list 待办清单 / archive 档案 / confirm 确认后执行；前端据此标标识 */
   landing?: AiLanding
   args: Record<string, unknown>
   missing: PreviewMissing[]
@@ -186,6 +194,8 @@ export interface CommitResult {
 /** 适配器执行上下文 */
 export interface ActionContext {
   operator: { id: string; nickname: string }
+  /** 当前用户角色标识（如 admin），供适配器与 MCP 控制器一致的权限口径 */
+  roles?: string[]
   /** 当前用户权限码，适配器可按需再判 */
   permissions: string[]
   /** 业务日期（YYYY-MM-DD） */
@@ -194,6 +204,10 @@ export interface ActionContext {
   text: string
   /** plan 阶段来源：voice / text */
   source: 'voice' | 'text'
+  /** 随本次指令一起上传的票据 ID（如一句话收尾款 + 发票），commit 时关联到凭证与合同 */
+  receiptIds?: string[]
+  /** 本指令的审计行 ID（commit 阶段可先回写 committed 再触发业务联动） */
+  auditId?: string
 }
 
 /**
@@ -206,6 +220,11 @@ export interface ActionContext {
  */
 export interface ActionAdapter {
   manifest: ActionManifest
+  /**
+   * 可选：按参数与用户上下文动态决定落点（如「收款并结清」走 confirm，普通记账仍走 draft）。
+   * 未实现时回退 manifest.landing。
+   */
+  resolveLanding?(args: Record<string, unknown>, ctx: ActionContext): AiLanding | Promise<AiLanding>
   preview(args: Record<string, unknown>, ctx: ActionContext): Promise<Preview>
   commit(args: Record<string, unknown>, ctx: ActionContext): Promise<Record<string, unknown>>
 }
@@ -223,6 +242,8 @@ export interface TokenPayload {
   text: string
   /** plan 阶段确定的「今天」（用户本地日期），commit 复用，避免跨零点前后不一致 */
   today?: string
+  /** 随本次指令一起上传的票据 ID */
+  receiptIds?: string[]
   /** 审计记录 ID：commit 时回写状态 */
   auditId?: string
   createdAt: number

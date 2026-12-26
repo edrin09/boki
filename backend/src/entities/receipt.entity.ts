@@ -7,7 +7,7 @@ import { decimalTransformer } from '../common/transformers/decimal.transformer'
  * 票据与识别记录（一键录入的原始落盘 + 结构化结果）
  */
 @Entity('fin_receipt')
-@Index('uk_receipt_sha256', ['companyId', 'sha256'], { unique: true })
+@Index('uk_receipt_sha256', ['companyId', 'sha256'], { unique: true, where: 'deleted_at IS NULL' })
 export class Receipt extends BaseEntity {
   @Index('idx_receipt_company')
   @Column({ name: 'company_id', type: 'varchar', length: 36, default: '' })
@@ -132,6 +132,10 @@ export class Receipt extends BaseEntity {
 
   @Column({ name: 'voucher_id', type: 'varchar', nullable: true, comment: '关联凭证ID（草稿或已入账，P17 使用）' })
   voucherId: string | null
+
+  @Index('idx_receipt_contract')
+  @Column({ name: 'contract_id', type: 'varchar', length: 36, nullable: true, comment: '关联合同ID（收款/开票关联合同时写入）' })
+  contractId: string | null
 
   /**
    * 关联的报销单ID列表（JSON 数组）。

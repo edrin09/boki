@@ -19,7 +19,7 @@ import { currentPeriod, periodToYear, yearStartDate } from '../../common/utils/d
 import { CompanyScopedRepository } from '../../common/company/company.repository'
 import { InjectCompanyRepo } from '../../common/company/company-repo.decorator'
 import { DataScopeService, DataScopeFilter } from '../../common/company/data-scope.service'
-import { AuxValueService, CORE_AUX_FIELDS, AuxMap } from '../aux/aux-value.service'
+import { AuxValueService, CORE_AUX_FIELDS, AuxMap } from '../auxiliary/aux-value.service'
 import type { BooksQueryDto, LedgerQueryDto, SummaryQueryDto, AuxBalanceQueryDto } from './dto/books.dto'
 import {
   AmountSet,

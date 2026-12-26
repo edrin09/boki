@@ -17,11 +17,11 @@ export enum BalanceDirection {
   CREDIT = 'credit', // 贷方
 }
 
-/** 凭证状态 */
+/** 凭证状态（审核通过即自动过账为 POSTED；APPROVED 仅作历史数据与旧版插件兼容保留） */
 export enum VoucherStatus {
-  DRAFT = 'draft', // 草稿（未审核）
-  APPROVED = 'approved', // 已审核（待记账，不进账簿）
-  POSTED = 'posted', // 已入账（过账后进入账簿）
+  DRAFT = 'draft', // 草稿（未审核，不进账簿）
+  APPROVED = 'approved', // 已审核（兼容/中间态；正常审核直接落 POSTED）
+  POSTED = 'posted', // 已入账（审核通过即自动入账，进入账簿与报表）
   CANCELLED = 'cancelled', // 已作废
 }
 

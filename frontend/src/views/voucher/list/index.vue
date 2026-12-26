@@ -5,7 +5,6 @@
         <PeriodPicker v-model="period" width="150px" />
         <el-select v-model="query.status" placeholder="凭证状态" clearable style="width: 120px" @change="search">
           <el-option label="未审核" value="draft" />
-          <el-option label="已审核(待记账)" value="approved" />
           <el-option label="已入账" value="posted" />
           <el-option label="已作废" value="cancelled" />
         </el-select>
@@ -45,7 +44,7 @@
         </el-button>
       </div>
 
-      <!-- VO-09 批量记账 / 取消记账：逐张处理，部分失败不影响已成功凭证 -->
+      <!-- 批量审核（审核通过即自动入账）与按勾选导出/打印：逐张处理，部分失败不影响已成功凭证 -->
       <div v-if="selectedIds.length > 0" class="page-toolbar batch-bar">
         <span class="batch-bar__tip">已选 {{ selectedIds.length }} 张凭证</span>
         <el-button
@@ -56,24 +55,6 @@
           @click="onBatchApprove"
         >
           批量审核
-        </el-button>
-        <el-button
-          v-permission="'voucher:approve'"
-          type="success"
-          size="small"
-          :loading="batchLoading"
-          @click="onBatchPost"
-        >
-          批量记账
-        </el-button>
-        <el-button
-          v-permission="'voucher:unapprove'"
-          type="warning"
-          size="small"
-          :loading="batchLoading"
-          @click="onBatchUnpost"
-        >
-          批量取消记账
         </el-button>
         <el-button link size="small" @click="selectedIds = []">清空选择</el-button>
         <el-alert
@@ -160,7 +141,7 @@
                 复制
               </el-button>
               <el-button
-                v-if="voucher.status === 'draft'"
+                v-if="voucher.status === 'draft' || voucher.status === 'approved'"
                 v-permission="'voucher:approve'"
                 link
                 type="success"
@@ -169,28 +150,10 @@
                 审核
               </el-button>
               <el-button
-                v-if="voucher.status === 'approved'"
-                v-permission="'voucher:approve'"
-                link
-                type="success"
-                @click="onPost(voucher)"
-              >
-                记账
-              </el-button>
-              <el-button
-                v-if="voucher.status === 'posted'"
+                v-if="voucher.status === 'posted' || voucher.status === 'approved'"
                 v-permission="'voucher:unapprove'"
                 link
                 type="warning"
-                @click="onUnpost(voucher)"
-              >
-                取消记账
-              </el-button>
-              <el-button
-                v-if="voucher.status === 'approved'"
-                v-permission="'voucher:unapprove'"
-                link
-                type="info"
                 @click="onUnapprove(voucher)"
               >
                 反审核
@@ -275,42 +238,22 @@
           <div class="voucher-card__foot">
             <span>制单：{{ voucher.createdByName || '-' }}</span>
             <span v-if="voucher.approvedByName">审核：{{ voucher.approvedByName }}</span>
-            <span v-if="voucher.postedByName">记账：{{ voucher.postedByName }}</span>
+            <span v-if="voucher.postedByName && voucher.postedByName !== voucher.approvedByName">入账：{{ voucher.postedByName }}</span>
             <span v-if="voucher.remark" class="voucher-card__remark">备注：{{ voucher.remark }}</span>
-            <!-- VO-07 单据：附件数 / 关联票据数实时统计 + 最小上传、关联入口 -->
-            <span class="voucher-card__evidence">
+            <!-- 附件只读展示：附件在新增凭证时一并上传，列表只提供预览 -->
+            <span v-if="(voucher.attachmentList ?? []).length" class="voucher-card__attachments">
               <el-icon><Paperclip /></el-icon>
-              <span>附件 {{ voucher.attachments ?? 0 }} 张</span>
-              <span>票据 {{ voucher.receiptCount ?? 0 }} 张</span>
-              <el-upload
-                v-permission="'voucher:update'"
-                :show-file-list="false"
-                :http-request="(opt: any) => onUploadEvidence(voucher, opt.file)"
-                :disabled="uploadingId === voucher.id"
+              <span class="voucher-card__attachment-label">附件</span>
+              <span
+                v-for="att in voucher.attachmentList"
+                :key="att.id"
+                class="voucher-card__attachment"
+                :class="{ 'is-disabled': !att.previewable }"
+                :title="att.previewable ? `点击预览：${att.fileName}` : att.fileName"
+                @click="onPreviewAttachment(voucher.id, att)"
               >
-                <el-button link type="primary" size="small" :loading="uploadingId === voucher.id">上传附件</el-button>
-              </el-upload>
-              <el-button
-                v-if="voucher.status === 'draft'"
-                v-permission="'voucher:list'"
-                link
-                type="info"
-                size="small"
-                @click="onRevisions(voucher)"
-              >
-                修改记录
-              </el-button>
-            </span>
-            <span>
-              <el-button
-                v-permission="'voucher:update'"
-                link
-                type="primary"
-                size="small"
-                @click="openEvidence(voucher)"
-              >
-                关联/查看单据（{{ voucher.receiptCount ?? 0 }}）
-              </el-button>
+                {{ att.fileName }}
+              </span>
             </span>
             <div class="voucher-card__totals">
               <span>借方合计 <b class="amount amount--debit">{{ formatAmount(voucher.debitTotal) }}</b></span>
@@ -369,57 +312,6 @@
       </template>
     </el-dialog>
 
-    <!-- VO-07 单据：关联票据 / 查看附件（最小可用交互） -->
-    <el-dialog v-model="evidence.visible" :title="`单据管理 · ${evidence.label}`" width="720px" destroy-on-close>
-      <div v-loading="evidence.loading">
-        <div class="evidence-section__title">已关联票据（{{ evidence.linkedReceipts.length }}）</div>
-        <el-table :data="evidence.linkedReceipts" size="small" empty-text="尚未关联票据">
-          <el-table-column prop="fileName" label="票据文件" min-width="220" show-overflow-tooltip />
-          <el-table-column prop="receiptTypeName" label="票据类型" width="120" />
-          <el-table-column label="操作" width="190" align="center">
-            <template #default="{ row }">
-              <el-button link type="primary" :disabled="!isPreviewable(row)" @click="onPreviewReceiptFile(row)">预览</el-button>
-              <el-button link type="primary" @click="viewReceipt(row)">查看票据</el-button>
-              <el-button link type="danger" @click="onDetachReceipt(row)">取消关联</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-        <div class="evidence-section__title">可关联票据</div>
-        <el-table :data="evidence.candidates" size="small" max-height="220" empty-text="暂无可关联的票据">
-          <el-table-column prop="fileName" label="票据文件" min-width="220" show-overflow-tooltip />
-          <el-table-column prop="receiptTypeName" label="票据类型" width="120" />
-          <el-table-column label="操作" width="150" align="center">
-            <template #default="{ row }">
-              <el-button link type="primary" :disabled="!isPreviewable(row)" @click="onPreviewReceiptFile(row)">预览</el-button>
-              <el-button
-                v-if="!row.linked && !row.occupied"
-                link
-                type="primary"
-                @click="onAttachReceipt(row)"
-              >
-                关联
-              </el-button>
-              <span v-else class="evidence-muted">{{ row.linked ? '已关联' : '其他凭证占用' }}</span>
-            </template>
-          </el-table-column>
-        </el-table>
-        <div class="evidence-section__title">已上传附件（{{ evidence.files.length }}）</div>
-        <el-table :data="evidence.files" size="small" empty-text="尚未上传附件">
-          <el-table-column prop="fileName" label="附件文件名" min-width="220" show-overflow-tooltip />
-          <el-table-column label="大小" width="100" align="right">
-            <template #default="{ row }">{{ formatBytes(row.fileSize) }}</template>
-          </el-table-column>
-          <el-table-column label="操作" width="190" align="center">
-            <template #default="{ row }">
-              <el-button link type="primary" :disabled="!row.previewable" @click="onPreviewAttachment(row)">预览</el-button>
-              <el-button link type="primary" @click="onDownloadAttachment(row)">下载</el-button>
-              <el-button link type="danger" @click="onRemoveAttachment(row)">移除</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-      </div>
-    </el-dialog>
-
     <!-- VO-06 修改历史：按修订序号倒序展示每次修改前的分录快照 -->
     <el-dialog v-model="history.visible" :title="`修改记录 · ${history.label}`" width="760px" destroy-on-close>
       <div v-loading="history.loading">
@@ -448,42 +340,94 @@
       </div>
     </el-dialog>
     <!-- AU-04 / AU-03 流转与操作记录：状态时间轴 + 结构化操作日志 -->
-    <el-dialog v-model="audit.visible" :title="`流转与操作记录 · ${audit.label}`" width="860px" destroy-on-close>
-      <div v-loading="audit.loading">
+    <el-dialog v-model="audit.visible" width="860px" destroy-on-close>
+      <template #header>
+        <div class="audit-header">
+          <span class="audit-header__icon"><el-icon><Clock /></el-icon></span>
+          <div class="audit-header__text">
+            <span class="audit-header__title">流转与操作记录</span>
+            <span class="audit-header__sub">{{ audit.label }}</span>
+          </div>
+        </div>
+      </template>
+      <div v-loading="audit.loading" class="audit-body">
         <el-tabs v-model="audit.tab">
-          <el-tab-pane label="状态时间轴" name="status">
-            <el-empty v-if="!audit.loading && audit.statusLogs.length === 0" description="暂无状态流转记录（升级前无记录）" />
+          <el-tab-pane name="status">
+            <template #label>
+              <span class="audit-tab-label">
+                状态时间轴<em v-if="audit.statusLogs.length">{{ audit.statusLogs.length }}</em>
+              </span>
+            </template>
+            <div v-if="!audit.loading && audit.statusLogs.length === 0" class="audit-empty">
+              <el-empty description="暂无状态流转记录（升级前无记录）" :image-size="72" />
+            </div>
             <el-timeline v-else class="audit-timeline">
               <el-timeline-item
                 v-for="log in audit.statusLogs"
                 :key="log.id"
-                :timestamp="formatDate(log.createdAt)"
+                :type="statusMeta(log.toStatus).type"
                 placement="top"
               >
-                <div class="audit-line">
-                  <b>{{ statusText(log.fromStatus) }} → {{ statusText(log.toStatus) }}</b>
-                  <span class="evidence-muted">操作人：{{ log.operatorName || '-' }}</span>
+                <div class="audit-card">
+                  <div class="audit-card__head">
+                    <div class="audit-card__flow">
+                      <el-tag :type="statusMeta(log.fromStatus).type" size="small" effect="plain" round>
+                        {{ statusMeta(log.fromStatus).label }}
+                      </el-tag>
+                      <el-icon class="audit-card__arrow"><Right /></el-icon>
+                      <el-tag :type="statusMeta(log.toStatus).type" size="small" effect="dark" round>
+                        {{ statusMeta(log.toStatus).label }}
+                      </el-tag>
+                    </div>
+                    <span class="audit-card__time">{{ formatDateTime(log.createdAt) }}</span>
+                  </div>
+                  <div class="audit-card__operator">
+                    <span class="audit-card__avatar">{{ initialOf(log.operatorName) }}</span>
+                    <span>操作人：{{ log.operatorName || '-' }}</span>
+                  </div>
+                  <div v-if="log.reason" class="audit-card__reason">
+                    <span class="audit-card__reason-label">原因</span>
+                    <span>{{ log.reason }}</span>
+                  </div>
                 </div>
-                <div v-if="log.reason" class="evidence-muted">原因：{{ log.reason }}</div>
               </el-timeline-item>
             </el-timeline>
           </el-tab-pane>
-          <el-tab-pane label="操作记录" name="logs">
-            <el-table :data="audit.logs" size="small" empty-text="暂无操作记录">
-              <el-table-column prop="createdAt" label="时间" width="165" />
-              <el-table-column prop="username" label="操作人" width="110">
+          <el-tab-pane name="logs">
+            <template #label>
+              <span class="audit-tab-label">
+                操作记录<em v-if="audit.logs.length">{{ audit.logs.length }}</em>
+              </span>
+            </template>
+            <el-table :data="audit.logs" size="small" class="audit-logs" empty-text="暂无操作记录">
+              <el-table-column label="时间" width="170">
+                <template #default="{ row }">{{ formatDateTime(row.createdAt) || '-' }}</template>
+              </el-table-column>
+              <el-table-column label="操作人" width="110">
                 <template #default="{ row }">{{ row.username || '-' }}</template>
               </el-table-column>
-              <el-table-column prop="action" label="动作" min-width="140" show-overflow-tooltip />
+              <el-table-column label="动作" min-width="130" show-overflow-tooltip>
+                <template #default="{ row }">
+                  <span class="audit-logs__action">{{ row.action || '-' }}</span>
+                </template>
+              </el-table-column>
               <el-table-column label="变更前" min-width="160" show-overflow-tooltip>
-                <template #default="{ row }">{{ summarizeValue(row.beforeValue) }}</template>
+                <template #default="{ row }">
+                  <span :class="['audit-logs__value', { 'is-empty': !row.beforeValue }]">
+                    {{ summarizeValue(row.beforeValue) }}
+                  </span>
+                </template>
               </el-table-column>
               <el-table-column label="变更后" min-width="160" show-overflow-tooltip>
-                <template #default="{ row }">{{ summarizeValue(row.afterValue) }}</template>
-              </el-table-column>
-              <el-table-column label="结果" width="80" align="center">
                 <template #default="{ row }">
-                  <el-tag :type="row.success ? 'success' : 'danger'" size="small">
+                  <span :class="['audit-logs__value', { 'is-empty': !row.afterValue }]">
+                    {{ summarizeValue(row.afterValue) }}
+                  </span>
+                </template>
+              </el-table-column>
+              <el-table-column label="结果" width="76" align="center">
+                <template #default="{ row }">
+                  <el-tag :type="row.success ? 'success' : 'danger'" size="small" round>
                     {{ row.success ? '成功' : '失败' }}
                   </el-tag>
                 </template>
@@ -556,11 +500,14 @@
                 {{ auxDrawer.partnerName }}
               </el-link>
             </el-descriptions-item>
-            <el-descriptions-item v-if="auxDrawer.data.manager" label="负责人">{{ auxDrawer.data.manager }}</el-descriptions-item>
-            <el-descriptions-item v-if="auxDrawer.data.contractNo" label="合同编号">{{ auxDrawer.data.contractNo }}</el-descriptions-item>
-            <el-descriptions-item v-if="auxDrawer.data.contractAmount" label="合同金额">{{ formatAmount(auxDrawer.data.contractAmount) }}</el-descriptions-item>
-            <el-descriptions-item v-if="auxDrawer.data.startDate || auxDrawer.data.endDate" label="项目周期">
-              {{ [auxDrawer.data.startDate, auxDrawer.data.endDate].filter(Boolean).join(' ~ ') }}
+            <el-descriptions-item v-if="auxDrawer.contractsState === 'ok' && auxDrawer.contracts.length" label="合同总额合计">
+              {{
+                formatAmount(
+                  auxDrawer.contractsSummary?.contractAmount != null
+                    ? Number(auxDrawer.contractsSummary.contractAmount)
+                    : auxDrawer.contracts.reduce((s: number, c: any) => s + Number(c.contractAmount || 0), 0),
+                )
+              }}
             </el-descriptions-item>
             <el-descriptions-item v-if="auxDrawer.data.remark" label="备注">{{ auxDrawer.data.remark }}</el-descriptions-item>
           </el-descriptions>
@@ -610,7 +557,7 @@
             />
           </template>
           <div v-else-if="auxDrawer.contractsState === 'denied'" class="aux-drawer__hint">
-            当前角色无合同管理权限或未安装合同插件，无法显示关联合同
+            当前角色无合同管理权限或合同功能未启用，无法显示关联合同
           </div>
         </template>
 
@@ -926,15 +873,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Search, Download, Paperclip, Tickets, Printer, DataAnalysis, CircleCheck } from '@element-plus/icons-vue'
-import { voucherApi, partnerApi, employeeApi, projectApi, pluginApi, get, download as downloadFile, fileStamp } from '@/api'
-import { recordFileUrl } from '@/api/voice'
+import { Plus, Search, Download, Paperclip, Tickets, Printer, DataAnalysis, CircleCheck, Clock, Right } from '@element-plus/icons-vue'
+import { voucherApi, partnerApi, employeeApi, projectApi, isContractFeatureAvailable, get, download as downloadFile, fileStamp } from '@/api'
 import service from '@/api/http'
 import { ok, usePagedList } from '@/composables/useList'
-import { currentPeriod, formatAmount, formatDate, voucherStatusMeta, VOUCHER_WORDS } from '@/utils/format'
+import { currentPeriod, formatAmount, formatDate, formatDateTime, voucherStatusMeta, VOUCHER_WORDS } from '@/utils/format'
 import { useUserStore } from '@/stores/user'
 import { useBasicStore } from '@/stores/basic'
 import AppPagination from '@/components/common/AppPagination.vue'
@@ -1006,7 +952,9 @@ function queryPeriod(): number | undefined {
 
 function queryStatus(): string {
   const raw = String(route.query.status ?? '')
-  return ['draft', 'approved', 'posted', 'cancelled'].includes(raw) ? raw : ''
+  // 历史跳转链接可能带 status=approved（旧的已审核待记账），审核即入账后统一映射到已入账
+  if (raw === 'approved') return 'posted'
+  return ['draft', 'posted', 'cancelled'].includes(raw) ? raw : ''
 }
 
 /** 凭证字筛选：只接受系统内置凭证字，避免脏参数打到后端 */
@@ -1072,8 +1020,8 @@ watch(
 async function onApprove(voucher: any) {
   try {
     await ElMessageBox.prompt(
-      `确认审核「${voucher.word} 第 ${pad(voucher.voucherNo)} 号」凭证吗？审核后仍需执行「记账」才计入账簿与报表。请输入「审核」确认。`,
-      '审核凭证',
+      `确认审核「${voucher.word} 第 ${pad(voucher.voucherNo)} 号」凭证吗？审核通过后将自动入账，计入账簿与报表并生成资金流水，无需再手动记账。请输入「审核」确认。`,
+      '审核并自动入账',
       {
         type: 'warning',
         confirmButtonText: '确认审核',
@@ -1087,60 +1035,14 @@ async function onApprove(voucher: any) {
   }
   try {
     await voucherApi.approve(voucher.id)
-    ok('审核成功')
+    ok('审核成功，已自动入账')
     load()
   } catch {
     /* 错误已提示 */
   }
 }
 
-/** VO-09 记账 */
-async function onPost(voucher: any) {
-  try {
-    await ElMessageBox.prompt(
-      `确认将「${voucher.word} 第 ${pad(voucher.voucherNo)} 号」记账吗？记账后凭证进入账簿、报表与期末结转取数口径，并生成资金单据。请输入「记账」确认。`,
-      '凭证记账',
-      {
-        type: 'warning',
-        confirmButtonText: '确认记账',
-        cancelButtonText: '取消',
-        inputPlaceholder: '请输入「记账」',
-        inputValidator: (v: string) => (v && v.trim() === '记账' ? true : '请输入「记账」两个字以确认'),
-      },
-    )
-  } catch {
-    return
-  }
-  try {
-    await voucherApi.post(voucher.id)
-    ok('记账成功')
-    load()
-  } catch {
-    /* 错误已提示 */
-  }
-}
-
-/** VO-09 取消记账 */
-async function onUnpost(voucher: any) {
-  try {
-    await ElMessageBox.confirm(
-      `确认取消「${voucher.word} 第 ${pad(voucher.voucherNo)} 号」的记账吗？取消后凭证回到已审核未入账，退出账簿与报表，并删除由本凭证生成的资金单据。`,
-      '取消记账',
-      { type: 'warning', confirmButtonText: '确认取消记账', cancelButtonText: '取消' },
-    )
-  } catch {
-    return
-  }
-  try {
-    await voucherApi.unpost(voucher.id)
-    ok('已取消记账')
-    load()
-  } catch {
-    /* 错误已提示 */
-  }
-}
-
-// ============ 批量记账 / 批量取消记账（多选卡片） ============
+// ============ 多选（批量审核 / 按勾选导出打印） ============
 const selectedIds = ref<string[]>([])
 const printingPdf = ref(false)
 const batchLoading = ref(false)
@@ -1148,7 +1050,7 @@ const batchResult = ref<{ ok: Array<{ id: string; no: string }>; failed: Array<{
 const batchResultTitle = computed(() => {
   const r = batchResult.value
   if (!r) return ''
-  return `成功 ${r.ok.length} 张，失败 ${r.failed.length} 张`
+  return `批量审核：成功 ${r.ok.length} 张，失败 ${r.failed.length} 张`
 })
 function toggleSelect(id: string, checked: boolean) {
   if (checked) {
@@ -1157,40 +1059,7 @@ function toggleSelect(id: string, checked: boolean) {
     selectedIds.value = selectedIds.value.filter((x) => x !== id)
   }
 }
-async function runBatch(action: 'post' | 'unpost') {
-  const ids = [...selectedIds.value]
-  if (!ids.length) return
-  const label = action === 'post' ? '批量记账' : '批量取消记账'
-  try {
-    await ElMessageBox.confirm(`确认对已选的 ${ids.length} 张凭证执行「${label}」吗？逐张处理，部分失败不影响其他凭证。`, label, {
-      type: 'warning',
-      confirmButtonText: '确认执行',
-      cancelButtonText: '取消',
-    })
-  } catch {
-    return
-  }
-  batchLoading.value = true
-  try {
-    const res = action === 'post' ? await voucherApi.batchPost(ids) : await voucherApi.batchUnpost(ids)
-    batchResult.value = res
-    selectedIds.value = res.ok.map((x) => x.id)
-    if (res.failed.length === 0) ElMessage.success(`${label}成功 ${res.ok.length} 张`)
-    else ElMessage.warning(`${label}完成：成功 ${res.ok.length} 张，失败 ${res.failed.length} 张`)
-    load()
-  } catch {
-    /* 错误已提示 */
-  } finally {
-    batchLoading.value = false
-  }
-}
-function onBatchPost() {
-  return runBatch('post')
-}
-function onBatchUnpost() {
-  return runBatch('unpost')
-}
-/** VO-15 批量审核：逐张复用单张审核校验（自审限制/期间/附件/状态），部分失败列出原因 */
+/** VO-15 批量审核（审核通过即自动入账）：逐张复用单张审核校验（自审限制/期间/附件/状态），部分失败列出原因 */
 async function onBatchApprove() {
   const ids = [...selectedIds.value]
   if (!ids.length) {
@@ -1198,11 +1067,15 @@ async function onBatchApprove() {
     return
   }
   try {
-    await ElMessageBox.confirm(`确认对已选的 ${ids.length} 张凭证执行「批量审核」吗？逐张处理，部分失败不影响其他凭证。`, '批量审核', {
-      type: 'warning',
-      confirmButtonText: '确认执行',
-      cancelButtonText: '取消',
-    })
+    await ElMessageBox.confirm(
+      `确认对已选的 ${ids.length} 张凭证执行「批量审核」吗？审核通过的凭证将自动入账，逐张处理，部分失败不影响其他凭证。`,
+      '批量审核并自动入账',
+      {
+        type: 'warning',
+        confirmButtonText: '确认执行',
+        cancelButtonText: '取消',
+      },
+    )
   } catch {
     return
   }
@@ -1222,42 +1095,7 @@ async function onBatchApprove() {
   }
 }
 
-// ============ VO-07 单据：关联票据 / 上传附件 ============
-const uploadingId = ref<string>('')
-const evidence = reactive({
-  visible: false,
-  loading: false,
-  label: '',
-  voucherId: '',
-  linkedReceipts: [] as any[],
-  candidates: [] as any[],
-  files: [] as any[],
-})
-function formatBytes(size: number): string {
-  const n = Number(size) || 0
-  if (n < 1024) return `${n} B`
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
-  return `${(n / 1024 / 1024).toFixed(2)} MB`
-}
-async function loadEvidence(voucherId: string) {
-  evidence.loading = true
-  try {
-    const res: any = await voucherApi.evidence(voucherId)
-    evidence.linkedReceipts = res?.linkedReceipts ?? []
-    // 可关联列表：已关联的排前面（显示为「已关联」），其余按原顺序
-    evidence.candidates = res?.receipts ?? []
-    evidence.files = res?.attachments ?? []
-  } catch {
-    /* 错误已提示 */
-  } finally {
-    evidence.loading = false
-  }
-}
-function viewReceipt(row: any) {
-  const receiptId = row?.receiptId || row?.id
-  if (!receiptId) return
-  router.push({ path: '/voucher/receipt-ledger', query: { receiptId } })
-}
+// ============ 附件预览（列表只读展示附件，不在这里做上传/关联/移除） ============
 const highlightVoucherId = ref('')
 let lastVoucherQueryId = ''
 async function handleVoucherIdQuery() {
@@ -1276,7 +1114,6 @@ async function handleVoucherIdQuery() {
       period.value = Number(d.period)
     }
     highlightVoucherId.value = id
-    await openEvidence(d)
     await nextTick()
     const el = document.getElementById('voucher-card-' + id)
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
@@ -1284,97 +1121,14 @@ async function handleVoucherIdQuery() {
     lastVoucherQueryId = ''
   }
 }
-async function openEvidence(voucher: any) {
-  evidence.voucherId = voucher.id
-  evidence.label = `${voucher.word} 第 ${pad(voucher.voucherNo)} 号`
-  evidence.linkedReceipts = []
-  evidence.candidates = []
-  evidence.files = []
-  evidence.visible = true
-  await loadEvidence(voucher.id)
-}
-async function onUploadEvidence(voucher: any, file: any) {
-  if (!file) return
-  uploadingId.value = voucher.id
-  try {
-    await voucherApi.uploadAttachment(voucher.id, file)
-    ElMessage.success('附件已上传')
-    load()
-    if (evidence.visible && evidence.voucherId === voucher.id) await loadEvidence(voucher.id)
-  } catch {
-    /* 错误已提示 */
-  } finally {
-    uploadingId.value = ''
-  }
-}
-async function onAttachReceipt(row: any) {
-  try {
-    await voucherApi.attachReceipt(evidence.voucherId, row.id)
-    ElMessage.success('票据已关联')
-    load()
-    await loadEvidence(evidence.voucherId)
-  } catch {
-    /* 错误已提示 */
-  }
-}
-async function onDetachReceipt(row: any) {
-  try {
-    await ElMessageBox.confirm(`确认取消关联票据「${row.fileName || ''}」吗？`, '取消关联', { type: 'warning' })
-  } catch {
+async function onPreviewAttachment(voucherId: string, row: any) {
+  if (!voucherId || !row?.id) return
+  if (!row.previewable) {
+    ElMessage.info('该附件格式不支持在线预览')
     return
   }
   try {
-    await voucherApi.detachReceipt(evidence.voucherId, row.receiptId)
-    ElMessage.success('已取消关联')
-    load()
-    await loadEvidence(evidence.voucherId)
-  } catch {
-    /* 错误已提示 */
-  }
-}
-async function onDownloadAttachment(row: any) {
-  try {
-    await voucherApi.downloadAttachment(evidence.voucherId, row.id, row.fileName || 'attachment')
-  } catch {
-    /* 错误已提示 */
-  }
-}
-function isPreviewable(row: any): boolean {
-  const mime = String(row?.mimeType || '')
-  const name = String(row?.fileName || '')
-  return mime === 'application/pdf' || /^image\//i.test(mime) || /\.(pdf|png|jpe?g|webp|gif|bmp)$/i.test(name)
-}
-async function onPreviewReceiptFile(row: any) {
-  try {
-    // 优先按凭证附件读取：VO-07 后附件表存相对 uploads 根的路径，不能假定
-    // voice 插件的 fin_receipt.storage_path 一定带 uploads/ 前缀。
-    const attachment = evidence.files.find(
-      (f: any) => f.id === row?.receiptId || f.id === row?.id || f.fileName === row?.fileName,
-    )
-    let res: any
-    if (attachment) {
-      res = await service.get(`/vouchers/${evidence.voucherId}/attachments/${attachment.id}/preview`, {
-        responseType: 'blob',
-      })
-    } else {
-      const receiptId = row?.receiptId || row?.id
-      if (!receiptId) return
-      res = await service.get(recordFileUrl(receiptId), { responseType: 'blob' })
-    }
-    const blob = res.data instanceof Blob ? res.data : new Blob([res?.data ?? res], { type: row?.mimeType || 'application/pdf' })
-    receiptIsPdf.value = blob.type === 'application/pdf' || /\.pdf$/i.test(row.fileName ?? '')
-    if (receiptUrl.value) URL.revokeObjectURL(receiptUrl.value)
-    receiptUrl.value = URL.createObjectURL(blob)
-    receiptName.value = row.fileName || '票据预览'
-    receiptVisible.value = true
-  } catch {
-    ElMessage.error('无法加载票据文件')
-  }
-}
-async function onPreviewAttachment(row: any) {
-  if (!evidence.voucherId || !row?.id) return
-  try {
-    const res: any = await voucherApi.previewAttachment(evidence.voucherId, row.id)
+    const res: any = await voucherApi.previewAttachment(voucherId, row.id)
     const blob = res instanceof Blob ? res : new Blob([res], { type: row.mimeType || 'application/octet-stream' })
     receiptIsPdf.value = blob.type === 'application/pdf' || /\.pdf$/i.test(row.fileName ?? '')
     if (receiptUrl.value) URL.revokeObjectURL(receiptUrl.value)
@@ -1383,21 +1137,6 @@ async function onPreviewAttachment(row: any) {
     receiptVisible.value = true
   } catch {
     ElMessage.error('无法加载附件文件')
-  }
-}
-async function onRemoveAttachment(row: any) {
-  try {
-    await ElMessageBox.confirm(`确认移除附件「${row.fileName || ''}」吗？移除后文件不可恢复。`, '移除附件', { type: 'warning' })
-  } catch {
-    return
-  }
-  try {
-    await voucherApi.removeAttachment(evidence.voucherId, row.id)
-    ElMessage.success('附件已移除')
-    load()
-    await loadEvidence(evidence.voucherId)
-  } catch {
-    /* 错误已提示 */
   }
 }
 
@@ -1425,21 +1164,37 @@ async function onRevisions(voucher: any) {
 }
 
 // ============ AU-04 / AU-03 状态时间轴与操作记录 ============
-const STATUS_TEXT: Record<string, string> = {
-  draft: '未审核',
-  approved: '已审核',
-  posted: '已入账',
-  cancelled: '已作废',
-  deleted: '已删除',
+const STATUS_META: Record<string, { label: string; type: 'info' | 'success' | 'danger' | 'warning' }> = {
+  draft: { label: '未审核', type: 'warning' },
+  approved: { label: '已审核', type: 'success' },
+  posted: { label: '已入账', type: 'success' },
+  cancelled: { label: '已作废', type: 'danger' },
+  deleted: { label: '已删除', type: 'danger' },
 }
-const statusText = (s: string | null) => (s ? STATUS_TEXT[s] ?? s : '新建')
+const statusMeta = (s: string | null) =>
+  s ? STATUS_META[s] ?? { label: s, type: 'info' as const } : { label: '新建', type: 'info' as const }
+const initialOf = (name: string | null | undefined) => (name || '?').trim().slice(0, 1)
+const LOG_FIELD_LABELS: Record<string, string> = {
+  debitTotal: '借方合计',
+  creditTotal: '贷方合计',
+  amount: '金额',
+  status: '状态',
+  word: '凭证字',
+  voucherNo: '凭证号',
+  voucherDate: '凭证日期',
+  period: '期间',
+}
 function summarizeValue(v: string | null | undefined) {
   if (!v) return '-'
   try {
     const obj = JSON.parse(v)
+    if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) return String(v).slice(0, 120)
     const parts: string[] = []
-    for (const key of ['debitTotal', 'creditTotal', 'amount', 'status', 'word', 'voucherNo', 'voucherDate', 'period']) {
-      if (obj[key] !== undefined && obj[key] !== null) parts.push(`${key}=${obj[key]}`)
+    for (const key of Object.keys(LOG_FIELD_LABELS)) {
+      if (obj[key] !== undefined && obj[key] !== null) {
+        const val = key === 'status' ? STATUS_META[obj[key]]?.label ?? obj[key] : obj[key]
+        parts.push(`${LOG_FIELD_LABELS[key]}：${val}`)
+      }
     }
     return parts.length ? parts.join('，') : JSON.stringify(obj).slice(0, 120)
   } catch {
@@ -1477,7 +1232,7 @@ async function onUnapprove(voucher: any) {
   let reason = ''
   try {
     const res = await ElMessageBox.prompt(
-      `确认反审核「${voucher.word} 第 ${pad(voucher.voucherNo)} 号」吗？反审核后退回未审核，原审核人与审核时间会保留在凭证上。`,
+      `确认反审核「${voucher.word} 第 ${pad(voucher.voucherNo)} 号」吗？反审核后凭证退回未审核草稿并退出账簿、报表（本凭证派生的资金流水一并清除），原审核人与审核时间会保留。修改后重新审核即可再次自动入账。`,
       '反审核',
       {
         type: 'warning',
@@ -1528,7 +1283,7 @@ async function onCancel(voucher: any) {
 async function onEdit(voucher: any) {
   // 只有草稿可改；模板已按状态收起修改入口，这里再做一次兜底守卫。
   if (voucher.status === 'posted') {
-    ElMessage.warning('已入账凭证不可直接修改，请先取消记账并反审核')
+    ElMessage.warning('已入账凭证不可直接修改，请先反审核退回草稿后再修改')
     return
   }
   if (voucher.status !== 'draft') {
@@ -1616,7 +1371,7 @@ async function submitReverse() {
 async function onRemove(voucher: any) {
   try {
     await ElMessageBox.prompt(
-      `确认删除「${voucher.word} 第 ${pad(voucher.voucherNo)} 号」凭证吗？仅草稿凭证可删除，删除后凭证号不复用。请输入「删除」确认。`,
+      `确认删除「${voucher.word} 第 ${pad(voucher.voucherNo)} 号」凭证吗？仅草稿凭证可删除，删除后凭证号不复用；关联的主票据台账也将同步删除移入回收站。请输入「删除」确认。`,
       '删除凭证',
       {
         type: 'warning',
@@ -1712,8 +1467,9 @@ const auxDrawer = reactive({
   data: null as any,
   /** 项目详情解析出的客户往来单位名 */
   partnerName: '',
-  /** 关联合同（contracts 插件） */
+  /** 关联合同（合同功能可用时展示） */
   contracts: [] as any[],
+  contractsSummary: null as { contractAmount?: number; receivedAmount?: number; restAmount?: number; count?: number } | null,
   contractsState: 'hidden' as 'hidden' | 'loading' | 'ok' | 'denied',
   /** 历史单据：凭证 / 收付款单 / 借款 / 报销 / 工资 */
   history: emptyAuxHistory() as ReturnType<typeof emptyAuxHistory>,
@@ -1792,18 +1548,23 @@ const auxTitle = computed(() => {
 const partnerTypeLabel = (t?: string) =>
   (({ customer: '客户', supplier: '供应商', both: '客户兼供应商' }) as Record<string, string>)[t ?? ''] ?? t ?? '-'
 
-/** 合同插件是否可用（installed + enabled），只检测一次 */
+/** 合同功能是否可用（独立 contracts 插件或合并后的 projects 插件），只检测一次 */
 const contractsPluginOk = ref<boolean | null>(null)
+let contractsPluginPromise: Promise<boolean> | null = null
 async function ensureContractsPlugin(): Promise<boolean> {
   if (contractsPluginOk.value !== null) return contractsPluginOk.value
-  try {
-    const installed = await pluginApi.installed()
-    const c = (installed ?? []).find((p: any) => p.manifest?.id === 'contracts')
-    contractsPluginOk.value = Boolean(c && c.enabled !== false && !(c as any).missingDependencies?.length)
-  } catch {
-    contractsPluginOk.value = false
+  if (!contractsPluginPromise) {
+    contractsPluginPromise = isContractFeatureAvailable()
+      .then((available) => {
+        contractsPluginOk.value = available
+        return available
+      })
+      .catch(() => {
+        contractsPluginOk.value = false
+        return false
+      })
   }
-  return contractsPluginOk.value
+  return contractsPluginPromise
 }
 
 async function openAux(kind: string, id: string, name?: string) {
@@ -1818,6 +1579,7 @@ async function openAux(kind: string, id: string, name?: string) {
     data: null,
     partnerName: '',
     contracts: [],
+    contractsSummary: null,
     contractsState: 'hidden',
     history: emptyAuxHistory(),
     historyState: 'hidden',
@@ -1838,14 +1600,15 @@ async function openAux(kind: string, id: string, name?: string) {
           .then((p: any) => (auxDrawer.partnerName = p?.name ?? ''))
           .catch(() => {})
       }
-      // 关联合同（需安装 contracts 插件且有权限；否则降级为提示）
+      // 关联合同（需合同功能可用且有权限；否则降级为提示）
       const pluginOk = await ensureContractsPlugin()
       const permOk = userStore.hasPermission('contracts') || userStore.hasRole('admin')
       if (pluginOk && permOk) {
         auxDrawer.contractsState = 'loading'
         try {
-          const res: any = await get('/contracts', { projectId: id, page: 1, pageSize: 50 })
+          const res: any = await get('/contracts', { projectId: id, page: 1, pageSize: 50 }, { silent: true })
           auxDrawer.contracts = res?.list ?? res?.items ?? []
+          auxDrawer.contractsSummary = res?.summary ?? null
           auxDrawer.contractsState = 'ok'
         } catch {
           auxDrawer.contractsState = 'denied'
@@ -2119,10 +1882,30 @@ async function onNumberCheck() {
   }
 }
 
+let externalRefreshTimer: ReturnType<typeof setTimeout> | null = null
+function onExternalDataChanged(): void {
+  if (externalRefreshTimer) clearTimeout(externalRefreshTimer)
+  externalRefreshTimer = setTimeout(() => {
+    externalRefreshTimer = null
+    basicStore.loadAuxDimensions(true)
+    void load()
+  }, 250)
+}
+
 onMounted(async () => {
   basicStore.loadAuxDimensions()
   await load()
   await handleVoucherIdQuery()
+  window.addEventListener('boki:data-changed', onExternalDataChanged)
+})
+
+onActivated(() => {
+  void load()
+})
+
+onUnmounted(() => {
+  window.removeEventListener('boki:data-changed', onExternalDataChanged)
+  if (externalRefreshTimer) clearTimeout(externalRefreshTimer)
 })
 </script>
 
@@ -2188,6 +1971,36 @@ onMounted(async () => {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  &__attachments {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  &__attachment-label {
+    color: var(--app-text-secondary);
+  }
+
+  &__attachment {
+    cursor: pointer;
+    color: var(--el-color-primary);
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+
+    &:hover {
+      text-decoration: underline;
+    }
+
+    &.is-disabled {
+      color: var(--app-text-secondary);
+      cursor: default;
+      text-decoration: none;
+    }
   }
 
   &__totals {
@@ -2348,17 +2161,194 @@ onMounted(async () => {
     margin-right: 8px;
   }
 }
-.evidence-section__title {
-  margin: 14px 0 6px;
-  font-size: 14px;
-  font-weight: 600;
-  &:first-child {
-    margin-top: 0;
-  }
-}
 .evidence-muted {
   color: var(--app-text-secondary);
   font-size: 12px;
+}
+
+// ============ AU-04 / AU-03 流转与操作记录弹窗 ============
+.audit-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+
+  &__icon {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 18px;
+    color: var(--app-primary);
+    background: #eef2ff;
+  }
+
+  &__text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  &__title {
+    font-size: 16px;
+    font-weight: 600;
+    color: #111827;
+    line-height: 1.3;
+  }
+
+  &__sub {
+    font-size: 12px;
+    color: var(--app-text-secondary);
+  }
+}
+
+.audit-body {
+  min-height: 160px;
+}
+
+.audit-tab-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+
+  em {
+    font-style: normal;
+    font-size: 11px;
+    line-height: 16px;
+    min-width: 18px;
+    padding: 0 5px;
+    border-radius: 9px;
+    text-align: center;
+    color: var(--app-primary);
+    background: #eef2ff;
+  }
+}
+
+.audit-empty {
+  padding: 12px 0 4px;
+}
+
+.audit-timeline {
+  padding: 8px 4px 0 2px;
+  max-height: 62vh;
+  overflow-y: auto;
+
+  :deep(.el-timeline-item__timestamp) {
+    display: none;
+  }
+
+  :deep(.el-timeline-item__tail) {
+    border-left: 2px solid #e5e7eb;
+  }
+
+  :deep(.el-timeline-item__node) {
+    width: 11px;
+    height: 11px;
+    box-shadow: 0 0 0 3px #fff;
+  }
+}
+
+.audit-card {
+  border: 1px solid var(--app-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #fbfcfe;
+  transition: border-color 0.15s, box-shadow 0.15s;
+
+  &:hover {
+    border-color: #c7d2fe;
+    box-shadow: 0 2px 8px rgba(79, 70, 229, 0.08);
+  }
+
+  &__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 8px;
+  }
+
+  &__flow {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  &__arrow {
+    color: #9ca3af;
+    font-size: 13px;
+  }
+
+  &__time {
+    font-size: 12px;
+    color: var(--app-text-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  &__operator {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    color: #374151;
+  }
+
+  &__avatar {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--app-primary);
+    background: #e0e7ff;
+    flex-shrink: 0;
+  }
+
+  &__reason {
+    margin-top: 8px;
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: #f3f4f6;
+    font-size: 12px;
+    color: #4b5563;
+    line-height: 1.5;
+    word-break: break-word;
+  }
+
+  &__reason-label {
+    display: inline-block;
+    margin-right: 6px;
+    padding: 0 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    color: #6b7280;
+    background: #e5e7eb;
+  }
+}
+
+.audit-logs {
+  :deep(.el-table__cell) {
+    padding: 7px 0;
+  }
+
+  &__action {
+    font-weight: 500;
+    color: #1f2937;
+  }
+
+  &__value {
+    font-size: 12px;
+    color: #4b5563;
+
+    &.is-empty {
+      color: #c0c4cc;
+    }
+  }
 }
 .revision-block {
   margin-bottom: 14px;

@@ -31,7 +31,8 @@ export interface PluginMenuContribution {
   title: string
   icon?: string
   path?: string
-  permission?: string
+  /** 访问所需权限码；数组表示满足任一即可（OR） */
+  permission?: string | string[]
   children?: PluginMenuContribution[]
 }
 

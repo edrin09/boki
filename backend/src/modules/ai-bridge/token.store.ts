@@ -37,6 +37,7 @@ export class TokenStore {
     text: string
     today?: string
     auditId?: string
+    receiptIds?: string[]
   }): TokenPayload {
     this.evict()
     const now = Date.now()
@@ -52,6 +53,7 @@ export class TokenStore {
       text: input.text,
       today: input.today,
       auditId: input.auditId,
+      receiptIds: input.receiptIds?.length ? input.receiptIds : undefined,
       createdAt: now,
       expiresAt: now + TTL_MS,
     }
@@ -85,6 +87,31 @@ export class TokenStore {
   cancel(token: string): void {
     const found = this.entries.get(token)
     if (found) found.cancelled = true
+  }
+
+  /** 查当前用户在该账套下最近一张未过期、未取消、未执行的待确认指令 */
+  findLatestPending(companyId: string, userId: string): TokenPayload | undefined {
+    const now = Date.now()
+    let latest: TokenPayload | undefined
+    for (const entry of this.entries.values()) {
+      if (entry.companyId !== companyId || entry.userId !== userId) continue
+      if (entry.cancelled || entry.committed || entry.expiresAt < now) continue
+      if (!latest || entry.createdAt > latest.createdAt) latest = entry
+    }
+    return latest
+  }
+
+  /** 取消该用户在该账套下所有待确认指令（新指令生成时作废旧指令，避免「确认」执行到上一笔） */
+  cancelPending(companyId: string, userId: string, exceptToken?: string): number {
+    let count = 0
+    for (const entry of this.entries.values()) {
+      if (entry.companyId !== companyId || entry.userId !== userId) continue
+      if (entry.cancelled || entry.committed) continue
+      if (exceptToken && entry.token === exceptToken) continue
+      entry.cancelled = true
+      count += 1
+    }
+    return count
   }
 
   /** 预览指纹：patch 修改后重新计算预览，比对是否与用户看到的一致 */

@@ -26,6 +26,8 @@ export interface McpTool {
   readonly description: string
   /** 需要的业务权限码；调用时按当前用户校验，admin 直接放行 */
   readonly permission?: string
+  /** 口语召回别名（中文），供语音助手等自然语言入口按元数据召回，不影响 MCP 协议报文 */
+  readonly aliases?: string[]
   readonly inputSchema: McpToolDescriptor['inputSchema']
   call(args: Record<string, unknown>, ctx: McpToolContext): Promise<McpToolResult | unknown>
 }

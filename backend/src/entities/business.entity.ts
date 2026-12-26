@@ -50,6 +50,10 @@ export class CashFlow extends BaseEntity {
   @Column({ name: 'project_id', type: 'varchar', nullable: true })
   projectId: string | null
 
+  @Index('idx_cash_flow_contract')
+  @Column({ name: 'contract_id', type: 'varchar', length: 36, nullable: true, comment: '关联合同ID（收款归集合同累计收款）' })
+  contractId: string | null
+
   @Column({ type: 'decimal', precision: 18, scale: 2, default: 0, transformer: decimalTransformer })
   amount: number
 

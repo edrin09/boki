@@ -10,8 +10,8 @@ export interface MenuNode {
   single?: boolean
   /** 叶子菜单的路由地址 */
   path?: string
-  /** 访问所需权限标识 */
-  permission?: string
+  /** 访问所需权限标识；数组表示满足任一即可（OR） */
+  permission?: string | string[]
   children?: MenuNode[]
 }
 
@@ -185,6 +185,14 @@ export function mergePluginMenus(
   return result
 }
 
+/** 权限匹配：未设置或空数组放行；数组按 OR（满足任一即可）匹配 */
+function matchPermission(required: string | string[] | undefined, permissions: string[]): boolean {
+  if (required == null) return true
+  if (Array.isArray(required) && required.length === 0) return true
+  const list = Array.isArray(required) ? required : [required]
+  return list.some((p) => permissions.includes(p))
+}
+
 /** 按权限过滤菜单（移除无权限项及空分组） */
 export function filterMenus(menus: MenuNode[], permissions: string[]): MenuNode[] {
   const result: MenuNode[] = []
@@ -198,7 +206,7 @@ export function filterMenus(menus: MenuNode[], permissions: string[]): MenuNode[
       continue
     }
 
-    if (menu.permission && !permissions.includes(menu.permission)) continue
+    if (!matchPermission(menu.permission, permissions)) continue
     if (menu.path) result.push(menu)
   }
 

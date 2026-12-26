@@ -16,6 +16,7 @@ export { AiDocTypeResolver } from './doc-type.resolver'
 export { DocSubmitAction } from './doc-submit.action'
 export { TokenStore } from './token.store'
 export { AiAuditService } from './audit.service'
+export * from './contract-linker.registry'
 export type { AiAuditRecord, AiAuditRecent } from './audit.service'
 export type { ResolvedAlias } from './doc-type.resolver'
 

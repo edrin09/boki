@@ -115,6 +115,12 @@
                     :label="item.name"
                     :value="item.id"
                   />
+                  <el-option
+                    v-if="entry.aux[d.code] && !auxOptions(d.code).some((o) => o.id === entry.aux[d.code])"
+                    :key="`hist-${entry.aux[d.code]}`"
+                    :label="entry.auxNames?.[d.code] || entry.aux[d.code]"
+                    :value="entry.aux[d.code]"
+                  />
                 </el-select>
                 <span v-else class="text-muted">-</span>
               </div>
@@ -173,6 +179,61 @@
         <el-form-item label="凭证说明">
           <el-input v-model="form.remark" type="textarea" :rows="2" maxlength="200" show-word-limit />
         </el-form-item>
+        <el-form-item v-if="hasContractsPerm && (contractOptions.length || form.contractId)" label="关联合同">
+          <el-select
+            v-model="form.contractId"
+            filterable
+            clearable
+            placeholder="选择合同（计入该合同累计收款）"
+            style="width: 360px"
+          >
+            <el-option
+              v-for="c in contractOptions"
+              :key="c.id"
+              :label="`${c.code} ${c.name}（${c.contractAmount}元）`"
+              :value="c.id"
+            />
+            <el-option
+              v-if="form.contractId && !contractOptions.some((c) => c.id === form.contractId) && linkedContract?.id === form.contractId"
+              :key="`hist-${form.contractId}`"
+              :label="`${linkedContract.code} ${linkedContract.name}（已结束）`"
+              :value="form.contractId"
+            />
+          </el-select>
+          <span class="text-muted" style="margin-left: 8px; font-size: 12px">仅显示在履约合同；累计收款满额后合同自动结束</span>
+        </el-form-item>
+        <el-form-item v-if="hasContractsPerm && !contractOptions.length && !form.contractId && linkedContract" label="关联合同">
+          <span class="linked-contract">
+            {{ linkedContract.code || '合同' }} {{ linkedContract.name }}
+            <span class="linked-contract__amt">（合同金额 ¥{{ formatAmount(linkedContract.contractAmount) }}）</span>
+          </span>
+        </el-form-item>
+        <el-form-item label="附件">
+          <div class="voucher-attachments">
+            <el-upload
+              :auto-upload="false"
+              :show-file-list="false"
+              multiple
+              :on-change="onPickFiles"
+            >
+              <el-button>选择附件</el-button>
+            </el-upload>
+            <span class="text-muted">支持多选，保存凭证时一并上传</span>
+            <div v-if="existingAttachments.length || pendingFiles.length" class="voucher-attachments__list">
+              <div v-for="att in existingAttachments" :key="att.id" class="voucher-attachments__item">
+                <el-icon><Paperclip /></el-icon>
+                <span class="voucher-attachments__name">{{ att.fileName }}</span>
+                <el-button link type="primary" size="small" :disabled="!att.previewable" @click="onPreviewAttachment(att)">预览</el-button>
+                <span class="text-muted">已上传</span>
+              </div>
+              <div v-for="(f, i) in pendingFiles" :key="`${f.name}-${i}`" class="voucher-attachments__item">
+                <el-icon><Paperclip /></el-icon>
+                <span class="voucher-attachments__name">{{ f.name }}</span>
+                <el-button link type="danger" size="small" @click="removePendingFile(i)">移除</el-button>
+              </div>
+            </div>
+          </div>
+        </el-form-item>
       </el-form>
 
       <div class="voucher-actions voucher-actions--bottom">
@@ -191,6 +252,12 @@
         <el-button v-if="isCopy" @click="goBack">取消复制</el-button>
       </div>
 
+      <!-- 附件预览 -->
+      <el-dialog v-model="preview.visible" :title="preview.name" width="720px" destroy-on-close @closed="onPreviewClosed">
+        <iframe v-if="preview.isPdf && preview.url" :src="preview.url" style="width: 100%; height: 70vh; border: none" />
+        <el-image v-else-if="preview.url" :src="preview.url" fit="contain" style="width: 100%; max-height: 70vh" />
+      </el-dialog>
+
       <el-alert
         type="info"
         :closable="false"
@@ -203,11 +270,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Plus } from '@element-plus/icons-vue'
-import { accountApi, voucherApi } from '@/api'
+import { Plus, Paperclip } from '@element-plus/icons-vue'
+import { accountApi, get, isContractFeatureAvailable, voucherApi } from '@/api'
+import { useUserStore } from '@/stores/user'
 import { ok } from '@/composables/useList'
 import { currentPeriod, formatAmount, VOUCHER_WORDS, toChineseAmount } from '@/utils/format'
 import { useBasicStore } from '@/stores/basic'
@@ -222,6 +290,8 @@ interface EntryRow {
   accountId: string
   /** 通用辅助核算值：维度编码 code -> 档案值 id（含旧四维，提交时另镜像旧字段兼容） */
   aux: Record<string, string>
+  /** 历史辅助核算名称快照：已结束的项目/合同不在下拉里时，仍显示名称而非 UUID */
+  auxNames?: Record<string, string>
   debit: number
   credit: number
 }
@@ -243,6 +313,7 @@ const form = reactive({
   voucherDate: dayjs().format('YYYY-MM-DD'),
   attachments: 0,
   remark: '',
+  contractId: '',
 })
 
 const entries = ref<EntryRow[]>([
@@ -253,6 +324,144 @@ const entries = ref<EntryRow[]>([
 const accountOptions = ref<any[]>([])
 const saving = ref(false)
 const nextNo = ref<number | null>(null)
+
+// ===== 关联合同提示（只读辅助；合同插件未装/无权限时静默不显示） =====
+const userStore = useUserStore()
+const linkedContract = ref<any>(null)
+const contractOptions = ref<any[]>([])
+const activeProjectId = computed(() => {
+  for (const e of entries.value) {
+    const pid = e.aux?.project
+    if (pid) return pid
+  }
+  return ''
+})
+const contractsPluginOk = ref<boolean | null>(null)
+let contractsPluginPromise: Promise<boolean> | null = null
+const hasContractsPerm = computed(() => userStore.hasPermission('contracts') || userStore.hasRole('admin'))
+
+function ensureContractsPlugin(): Promise<boolean> {
+  if (!contractsPluginPromise) {
+    contractsPluginPromise = isContractFeatureAvailable()
+      .then((available) => {
+        contractsPluginOk.value = available
+        return available
+      })
+      .catch(() => {
+        contractsPluginOk.value = false
+        return false
+      })
+  }
+  return contractsPluginPromise
+}
+
+async function loadContractOptions(projectId?: string) {
+  if (!contractsPluginOk.value || !hasContractsPerm.value) {
+    contractOptions.value = []
+    return
+  }
+  const pid = projectId || ''
+  try {
+    const res: any = await get('/contracts', { projectId: pid || undefined, status: 1, page: 1, pageSize: 100 }, { silent: true })
+    // 请求期间项目已切换时丢弃过期响应，避免覆盖当前项目的下拉
+    if (pid !== activeProjectId.value) return
+    contractOptions.value = res?.list ?? res?.items ?? []
+  } catch {
+    contractOptions.value = []
+  }
+}
+
+let linkedContractSeq = 0
+/** 已选合同不在「在履约」下拉中时（如已结束合同），按需补查一次用于回显 */
+async function syncLinkedContract(contractId: string) {
+  const seq = ++linkedContractSeq
+  linkedContract.value = null
+  if (!contractId || !contractsPluginOk.value || !hasContractsPerm.value) return
+  const inOptions = contractOptions.value.find((c: any) => c.id === contractId)
+  if (inOptions) {
+    linkedContract.value = inOptions
+    return
+  }
+  try {
+    const pid = activeProjectId.value || undefined
+    const res: any = await get('/contracts', { projectId: pid, page: 1, pageSize: 100 }, { silent: true })
+    if (seq !== linkedContractSeq || form.contractId !== contractId) return
+    let list: any[] = res?.list ?? res?.items ?? []
+    let found = list.find((c: any) => c.id === contractId)
+    if (!found && pid) {
+      const resAll: any = await get('/contracts', { page: 1, pageSize: 100 }, { silent: true })
+      if (seq !== linkedContractSeq || form.contractId !== contractId) return
+      list = resAll?.list ?? resAll?.items ?? []
+      found = list.find((c: any) => c.id === contractId)
+    }
+    linkedContract.value = found ?? null
+  } catch {
+    if (seq === linkedContractSeq) linkedContract.value = null
+  }
+}
+
+// 只监听项目与合同能力变化拉取下拉，不监听 form.contractId，避免每次手动选合同重复请求
+watch(
+  [activeProjectId, contractsPluginOk],
+  async ([projectId]) => {
+    if (!contractsPluginOk.value || !hasContractsPerm.value) {
+      contractOptions.value = []
+      linkedContract.value = null
+      return
+    }
+    const pid = (projectId as string) || ''
+    await loadContractOptions(pid || undefined)
+    if (activeProjectId.value === pid) await syncLinkedContract(form.contractId)
+  },
+  { immediate: true },
+)
+
+// 编辑/复制回填 contractId 时仅补查回显信息，不重拉下拉列表
+watch(
+  () => form.contractId,
+  (cid) => {
+    if (!cid) {
+      linkedContractSeq += 1
+      linkedContract.value = null
+      return
+    }
+    void syncLinkedContract(cid)
+  },
+)
+
+const existingAttachments = ref<any[]>([])
+const pendingFiles = ref<File[]>([])
+const preview = reactive({ visible: false, url: '', name: '', isPdf: false })
+
+function onPickFiles(uploadFile: any) {
+  const raw = uploadFile?.raw as File | undefined
+  if (!raw) return
+  const dup = pendingFiles.value.some((f) => f.name === raw.name && f.size === raw.size)
+  if (!dup) pendingFiles.value.push(raw)
+}
+function removePendingFile(index: number) {
+  pendingFiles.value.splice(index, 1)
+}
+async function onPreviewAttachment(att: any) {
+  if (!att?.id || !editId.value) return
+  try {
+    const res: any = await voucherApi.previewAttachment(editId.value, att.id)
+    const blob = res instanceof Blob ? res : new Blob([res], { type: att.mimeType || 'application/octet-stream' })
+    if (preview.url) URL.revokeObjectURL(preview.url)
+    preview.isPdf = blob.type === 'application/pdf' || /\.pdf$/i.test(att.fileName ?? '')
+    preview.url = URL.createObjectURL(blob)
+    preview.name = att.fileName || '附件预览'
+    preview.visible = true
+  } catch {
+    ElMessage.error('无法加载附件文件')
+  }
+}
+function onPreviewClosed() {
+  if (preview.url) {
+    URL.revokeObjectURL(preview.url)
+    preview.url = ''
+  }
+}
 
 function newRow(): EntryRow {
   return {
@@ -293,8 +502,8 @@ function taggable(entry: EntryRow): boolean {
   return acc?.category === 'profit' || acc?.category === 'cost'
 }
 
-/** 兼容旧行为：费用/成本类科目下部门、员工可「可选」挂载 */
-const OPTIONAL_TAGGABLE_CODES = ['department', 'employee']
+/** 兼容旧行为：费用/成本类科目下部门、员工可「可选」挂载；项目对全部科目可选（银行/应收等收款科目也要能归集项目） */
+const OPTIONAL_TAGGABLE_CODES = ['department', 'employee', 'project']
 
 function auxRequired(entry: EntryRow, code: string): boolean {
   return auxOf(entry).includes(code)
@@ -343,6 +552,7 @@ function showAuxCell(entry: EntryRow, code: string): boolean {
     auxRequired(entry, code) ||
     !!entry.aux[code] ||
     isEditableAux.value ||
+    (code === 'project' && basicStore.auxDimensions.some((d) => d.code === 'project')) ||
     (OPTIONAL_TAGGABLE_CODES.includes(code) && taggable(entry))
   )
 }
@@ -416,7 +626,10 @@ function onReset() {
   form.voucherDate = dayjs().format('YYYY-MM-DD')
   form.attachments = 0
   form.remark = ''
+  form.contractId = ''
   entries.value = [newRow(), newRow()]
+  existingAttachments.value = []
+  pendingFiles.value = []
   loadNextNo()
 }
 
@@ -484,6 +697,7 @@ async function save(approveNow: boolean) {
       voucherDate: form.voucherDate,
       attachments: form.attachments,
       remark: form.remark || undefined,
+      contractId: form.contractId || undefined,
       entries: entries.value
         .filter((e) => (e.debit || 0) !== 0 || (e.credit || 0) !== 0)
         .map((e) => {
@@ -512,6 +726,21 @@ async function save(approveNow: boolean) {
     } else {
       const created: any = await voucherApi.create(payload)
       voucherId = created?.id ?? ''
+    }
+
+    if (voucherId && pendingFiles.value.length) {
+      const failed: File[] = []
+      for (const file of pendingFiles.value) {
+        try {
+          await voucherApi.uploadAttachment(voucherId, file)
+        } catch {
+          failed.push(file)
+        }
+      }
+      pendingFiles.value = failed
+      if (failed.length) {
+        ElMessage.warning(`凭证已保存，但有 ${failed.length} 个附件上传失败`)
+      }
     }
 
     if (approveNow) {
@@ -562,6 +791,22 @@ function auxFromEntry(e: any): Record<string, string> {
   return aux
 }
 
+/** 还原辅助核算名称快照：优先接口返回的 auxNames，其次 aux 对象内的 valueName */
+function auxNamesFromEntry(e: any): Record<string, string> {
+  const names: Record<string, string> = {}
+  if (e?.auxNames && typeof e.auxNames === 'object') {
+    for (const [code, name] of Object.entries(e.auxNames)) {
+      if (typeof name === 'string' && name) names[code] = name
+    }
+  }
+  if (e?.aux && typeof e.aux === 'object') {
+    for (const [code, value] of Object.entries(e.aux)) {
+      if (value && typeof (value as any).valueName === 'string') names[code] = (value as any).valueName
+    }
+  }
+  return names
+}
+
 async function loadVoucherDetail(id: string) {
   const detail = await voucherApi.detail(id)
   // 编辑时凭证号是既成事实，不能显示「下一个可用号」（那是新建凭证的语义）
@@ -570,10 +815,13 @@ async function loadVoucherDetail(id: string) {
   form.voucherDate = String(detail.voucherDate).slice(0, 10)
   form.attachments = detail.attachments ?? 0
   form.remark = detail.remark ?? ''
+  form.contractId = detail.contractId ?? ''
+  existingAttachments.value = detail.attachmentList ?? []
   entries.value = (detail.entries ?? []).map((e: any) => ({
     summary: e.summary ?? '',
     accountId: e.accountId,
     aux: auxFromEntry(e),
+    auxNames: auxNamesFromEntry(e),
     debit: Number(e.debit ?? 0),
     credit: Number(e.credit ?? 0),
   }))
@@ -589,10 +837,12 @@ async function loadCopyPayload(id: string) {
   form.voucherDate = payload.voucherDate ?? dayjs().format('YYYY-MM-DD')
   form.attachments = 0
   form.remark = payload.remark ?? ''
+  form.contractId = payload.contractId ?? ''
   entries.value = (payload.entries ?? []).map((e: any) => ({
     summary: e.summary ?? '',
     accountId: e.accountId,
     aux: auxFromEntry(e),
+    auxNames: auxNamesFromEntry(e),
     debit: Number(e.debit ?? 0),
     credit: Number(e.credit ?? 0),
   }))
@@ -617,6 +867,8 @@ async function loadAccountsForForm() {
 async function initPage() {
   await loadAccountsForForm()
   await basicStore.loadAll()
+  await basicStore.loadAuxDimensions(true)
+  await ensureContractsPlugin()
   if (!accountOptions.value.length && basicStore.accounts.length) {
     accountOptions.value = basicStore.accounts
   }
@@ -709,6 +961,34 @@ onMounted(() => {
 
 .voucher-remark {
   margin-top: 14px;
+}
+
+.voucher-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+
+  &__list {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  &__item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+  }
+
+  &__name {
+    max-width: 320px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }
 
 .voucher-tip {
