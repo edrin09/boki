@@ -221,6 +221,7 @@ async function assertLanStrongPasswords(app: NestExpressApplication): Promise<vo
     .getMany()
   const weakUsernames: string[] = []
   for (const user of users) {
+    // 存量库兼容：历史版本预置的 123456 等弱密码同样按默认弱密码处理
     if (user.password && (await comparePassword('123456', user.password))) {
       weakUsernames.push(user.username)
     }

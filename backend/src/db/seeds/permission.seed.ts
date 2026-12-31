@@ -1354,16 +1354,3 @@ export const ROLE_SEED: Array<{
     ],
   },
 ]
-
-/** 默认用户种子 */
-export const USER_SEED: Array<{
-  username: string
-  password: string
-  nickname: string
-  roles: string[]
-}> = [
-  { username: 'admin', password: '123456', nickname: '系统管理员', roles: ['admin'] },
-  { username: 'accountant', password: '123456', nickname: '会计员', roles: ['accountant'] },
-  { username: 'cashier', password: '123456', nickname: '出纳员', roles: ['cashier'] },
-  { username: 'viewer', password: '123456', nickname: '查看员', roles: ['viewer'] },
-]
