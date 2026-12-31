@@ -24,7 +24,7 @@
 # 前端
 cd frontend && npm install && npm run dev
 
-# 后端（自动建 SQLite 数据库与默认管理员 admin/123456，只用于开发）
+# 后端（自动建 SQLite 数据库并创建管理员 admin；初始密码取 .env 的 INIT_ADMIN_PASSWORD，未设置则随机生成并在启动日志中打印一次）
 cd backend && npm install && npm run start:dev
 
 # 桌面端

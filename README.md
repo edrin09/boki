@@ -146,7 +146,7 @@ curl -s http://127.0.0.1:3000/api/mcp \
 |:--|:--|
 | Windows x64 | [GitHub Releases (latest)](https://github.com/edrin09/boki/releases/latest) · [Gitee 发行版](https://gitee.com/edrin/boki/releases) |
 
-当前最新版本 **v1.1.3**，安装包文件名 `BOKI-Setup-1.1.3.exe`（约 44 MB）。自带运行时，离线可装；由 **西安市未央区鹏云智码软件开发部（个体工商户）** 签名发布。浏览器提示 SmartScreen 拦截时点「仍要运行」即可。
+当前最新版本 **v1.2.32**，安装包文件名 `BOKI-Setup-1.2.32.exe`。自带运行时，离线可装；由 **西安市未央区鹏云智码软件开发部（个体工商户）** 签名发布。浏览器提示 SmartScreen 拦截时点「仍要运行」即可。
 
 ### 方式二：源码运行
 
@@ -163,14 +163,14 @@ npm install
 npm run dev                   # 打开 http://localhost:5173
 ```
 
-### 默认账号（首次登录后请改密码）
+### 初始账号（首次登录强制改密）
 
-| 角色 | 账号 | 密码 |
-|:--|:--|:--|
-| 超级管理员 | `admin` | `123456` |
-| 会计 | `accountant` | `123456` |
-| 出纳 | `cashier` | `123456` |
-| 查看员 | `viewer` | `123456` |
+> **没有固定默认密码**，也不再预置演示账号（accountant / cashier / viewer 均已取消）。全新库只创建一个管理员 `admin`。
+
+- **桌面安装版**：首次启动时自动生成 16 位随机强密码，只在启动日志里显示一次。
+  日志位置：`C:\ProgramData\BOKI\logs\server.log`，搜索「初始管理员账号」，其中「初始随机密码」一行即为登录密码。首次登录后系统强制要求修改密码。
+  该密码不写入数据库或文件；若首次启动后日志被轮转（移到 `server.log.1`）或删除，将无法找回，只能清空数据目录重新初始化。
+- **源码运行**：可在 `backend/.env` 中通过 `INIT_ADMIN_PASSWORD` 指定初始密码（须满足密码策略：8–64 位、至少包含大写字母、小写字母、数字、特殊字符中的 3 类、不含用户名、非常见弱密码），不指定则同桌面版生成随机密码并打印在后端启动日志中。
 
 > 离线 AI 能力按需下载模型：`npm run models:fetch`（OCR 约 25MB）、`npm run models:fetch-asr`（语音识别约 160MB）；大模型可接 Ollama / llama.cpp 本地推理，也可接 DeepSeek、通义千问等云端 API。模型没就绪不影响其余功能使用。
 
